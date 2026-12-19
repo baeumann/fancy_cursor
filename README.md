@@ -9,8 +9,8 @@ This is the small, easy-to-use project package. It includes the application, a o
 | File | What it does |
 |---|---|
 | `rubber_ring_web.pyw` | Starts the desktop overlay, browser control panel, reminders, sounds, and local API. |
-| `build_rubber_ring.py` | Builds the application with Nuitka on the current computer. |
-| `twitch_auth.py` | Signs in to Twitch and listens for follows, subscriptions, cheers, raids, and channel-point redemptions. |
+| `build_rubber_ring.py` | Builds the main app or, with `--twitch-addon`, the separate Twitch executable. |
+| `twitch_auth.py` | Twitch authentication and EventSub listener source used to create the Twitch add-on binary. |
 | `README.md` | Setup and usage instructions. |
 | `.gitignore` | Keeps build output and Python cache files out of Git. |
 | `.github/workflows/build.yml` | Automatically builds platform artifacts when you push to GitHub. |
@@ -41,6 +41,16 @@ py build_rubber_ring.py
 
 The builder automatically installs Nuitka (if needed), enables non-interactive downloads of compiler helpers, and writes the result to `dist/`. On Windows the result is `dist/RubberRingFollower.exe`.
 
+To also build the separate Twitch connector executable, run this second command:
+
+```powershell
+py build_rubber_ring.py --twitch-addon
+```
+
+The builder automatically installs the pinned `twitchAPI` dependency (`4.6.1`) and creates `dist/twitch-addon/RubberRingTwitchAddon.exe` on Windows (`.bin` on macOS/Linux). This is a console application because it needs to collect Twitch credentials on first launch, display connection logs, and support Ctrl+C to stop.
+
+The Twitch add-on build does not delete the main app output, so run the normal app build first and the `--twitch-addon` build second.
+
 Nuitka may download its Windows dependency-analysis helper (`depends.exe`) the first time. The builder includes `--assume-yes-for-downloads`, so the build will not stop at an interactive Yes/No prompt in GitHub Actions or a local terminal. Nuitka documents this switch for automatically downloading helpers such as the dependency walker and compiler tools. [Nuitka option reference](https://github.com/Nuitka/Nuitka-Action/blob/main/action.yml).
 
 Optional advanced commands:
@@ -55,7 +65,7 @@ py build_rubber_ring.py --version 1.2.0.0
 
 ### Automatic GitHub Releases (with downloadable binaries)
 
-A normal push to `main` or `master` creates downloadable build artifacts in the GitHub Actions run. It does not create a Release.
+A normal push to `main` or `master` creates downloadable build artifacts in the GitHub Actions run. The workflow builds the Rubber Ring desktop app and the Twitch add-on in separate jobs, so a problem with the experimental macOS/Linux desktop overlay does not hide a successful Twitch connector build.
 
 To create a GitHub Release with the compiled files attached, push a version tag:
 
@@ -64,13 +74,13 @@ git tag v1.0.1
 git push origin v1.0.1
 ```
 
-After the builds finish, the workflow automatically creates and publishes a GitHub Release named `Rubber Ring Follower v1.0.1` and attaches the platform packages. GitHub also provides its usual source-code ZIP and TAR.GZ archives. You do **not** need to create the Release manually in the GitHub website.
+After the builds finish, the workflow checks out the tagged repository again in the separate release job, then automatically creates and publishes a GitHub Release named `Rubber Ring Follower v1.0.1` and attaches both applications for each platform. The release includes `RubberRingFollower-*` desktop packages and `RubberRingTwitchAddon-*` console binaries. Each Actions job runs on a fresh runner, so the release job needs its own checkout for `gh release create --verify-tag`. GitHub also provides its usual source-code ZIP and TAR.GZ archives. You do **not** need to create the Release manually in the GitHub website.
 
 You can also use **Actions → Build and Release Rubber Ring Follower → Run workflow** and select a `v*` tag. Running it on a branch builds temporary Actions artifacts only; running it on a version tag also publishes/updates that tag's Release.
 
 The workflow creates the release with its assets before publishing it. This is important for repositories with immutable releases, where assets cannot be added after publication. If you already published a source-only release for a tag and GitHub prevents adding assets, create a new version tag (for example `v1.0.1`) after pushing the updated workflow. The existing published release may be immutable.
 
-The Windows package is the supported application. macOS and Linux packages are experimental compile checks, not usable cursor-overlay releases yet, because the current desktop overlay still uses Windows cursor/window APIs.
+The Windows package is the supported cursor-overlay application. macOS and Linux Rubber Ring desktop packages are experimental compile checks, not usable cursor-overlay releases yet, because the current desktop overlay still uses Windows cursor/window APIs. The Twitch add-on is a separate console executable built for each native runner; it still needs a reachable Rubber Ring API at `RUBBER_RING_BASE_URL` (localhost by default).
 
 ## 3. Set up Twitch once
 
@@ -87,13 +97,19 @@ The Twitch listener is a separate process. Start Rubber Ring Follower first and 
    py -m pip install --upgrade twitchAPI
    ```
 
-4. Start the Twitch integration in a terminal:
+4. Start the Twitch integration in a terminal. You can run the Python source:
 
    ```powershell
    py twitch_auth.py
    ```
 
-5. On first run, enter your Twitch Client ID, Client Secret, and channel login. The Client Secret input is hidden. Your browser opens so you can authorize the requested Twitch permissions.
+   Or run the compiled Windows add-on after building it:
+
+   ```powershell
+   .\dist\twitch-addon\RubberRingTwitchAddon.exe
+   ```
+
+5. On first run, enter your Twitch Client ID, Client Secret, and channel login. The Client Secret input is hidden. Your browser opens so you can authorize the requested Twitch permissions. The compiled add-on behaves the same way and keeps its terminal open for logs and Ctrl+C shutdown.
 
 The credentials and OAuth token are saved outside this repository in your user profile:
 
@@ -188,4 +204,4 @@ Replace the remote URL with your repository's URL.
 
 ## Platform status
 
-The desktop overlay currently depends on Windows cursor APIs, transparent window styling, click-through styles, and Windows sound support. The Twitch listener itself uses the standard Python Twitch API client, but the complete Rubber Ring overlay is currently Windows-only.
+The desktop overlay currently depends on Windows cursor APIs, transparent window styling, click-through styles, and Windows sound support. The Twitch connector is built as a separate console executable for Windows, macOS, and Linux. It requires the Rubber Ring API to be running at the configured `RUBBER_RING_BASE_URL`.

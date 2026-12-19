@@ -1,4 +1,4 @@
-name: Build and Release Rubber Ring Follower
+name: Build and Release Rubber Ring Follower + Twitch Add-on
 
 on:
   push:
@@ -92,9 +92,79 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-twitch-addon:
+    name: Twitch add-on - ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: windows
+            label: Windows x64
+            artifact: RubberRingTwitchAddon-windows
+          - runner: macos-latest
+            platform: macos
+            label: macOS
+            artifact: RubberRingTwitchAddon-macos
+          - runner: ubuntu-24.04
+            platform: linux
+            label: Linux x64
+            artifact: RubberRingTwitchAddon-linux
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential patchelf ccache
+
+      - name: Build Twitch add-on executable
+        run: python build_rubber_ring.py --twitch-addon --version 1.0.0.0
+
+      - name: Package Twitch add-on for download and release
+        shell: bash
+        run: |
+          mkdir -p package
+          case "${{ matrix.platform }}" in
+            windows)
+              test -f "dist/twitch-addon/RubberRingTwitchAddon.exe"
+              cp "dist/twitch-addon/RubberRingTwitchAddon.exe" \
+                "package/RubberRingTwitchAddon-windows-${{ runner.arch }}.exe"
+              ;;
+            macos)
+              test -f "dist/twitch-addon/RubberRingTwitchAddon.bin"
+              ditto -c -k --sequesterRsrc --keepParent \
+                "dist/twitch-addon/RubberRingTwitchAddon.bin" \
+                "package/RubberRingTwitchAddon-macos-${{ runner.arch }}.zip"
+              ;;
+            linux)
+              test -f "dist/twitch-addon/RubberRingTwitchAddon.bin"
+              tar -czf "package/RubberRingTwitchAddon-linux-${{ runner.arch }}.tar.gz" \
+                -C dist/twitch-addon RubberRingTwitchAddon.bin
+              ;;
+          esac
+          ls -lah package
+
+      - name: Upload Twitch add-on artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}-${{ runner.arch }}
+          path: package/
+          if-no-files-found: error
+          retention-days: 14
+
   publish-release:
     name: Publish GitHub Release with binaries
-    needs: build
+    needs: [build, build-twitch-addon]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -109,10 +179,10 @@ jobs:
           ref: ${{ github.ref }}
           fetch-depth: 0
 
-      - name: Download platform build artifacts
+      - name: Download all platform build artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: RubberRingFollower-*
+          pattern: RubberRing*
           path: release-assets
           merge-multiple: true
 
