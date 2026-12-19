@@ -12,6 +12,9 @@ application-data folder. Nothing secret is written beside this script.
 from __future__ import annotations
 
 import asyncio
+import base64
+import ctypes
+from ctypes import wintypes
 import getpass
 import json
 import logging
@@ -24,7 +27,7 @@ import urllib.request
 try:
     from twitchAPI.eventsub.websocket import EventSubWebsocket
     from twitchAPI.helper import first
-    from twitchAPI.oauth import UserAuthenticationStorageHelper
+    from twitchAPI.oauth import UserAuthenticationStorageHelper, UserAuthenticator
     from twitchAPI.twitch import Twitch
     from twitchAPI.type import AuthScope
 except ImportError as exc:  # pragma: no cover - depends on local installation
@@ -50,36 +53,215 @@ def get_app_data_dir() -> Path:
         folder = base / "rubber-ring-follower"
 
     folder.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            folder.chmod(0o700)
+        except OSError:
+            pass
     return folder
 
 
 APP_DATA_DIR = get_app_data_dir()
 CONFIG_FILE = APP_DATA_DIR / "twitch_config.json"
 TOKEN_FILE = APP_DATA_DIR / "twitch_user_token.json"
+_DPAPI_ENTROPY = b"RubberRingFollower:TwitchCredentials:v1"
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def _dpapi_transform(data: bytes, *, protect: bool) -> bytes:
+    """Encrypt/decrypt bytes for the current Windows user with DPAPI."""
+    if os.name != "nt":
+        raise RuntimeError("Windows DPAPI is only available on Windows.")
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    input_buffer = ctypes.create_string_buffer(data, len(data))
+    entropy_buffer = ctypes.create_string_buffer(_DPAPI_ENTROPY, len(_DPAPI_ENTROPY))
+    input_blob = _DataBlob(
+        len(data), ctypes.cast(input_buffer, ctypes.POINTER(ctypes.c_ubyte))
+    )
+    entropy_blob = _DataBlob(
+        len(_DPAPI_ENTROPY), ctypes.cast(entropy_buffer, ctypes.POINTER(ctypes.c_ubyte))
+    )
+    output_blob = _DataBlob()
+    flags = 0x1  # CRYPTPROTECT_UI_FORBIDDEN
+
+    if protect:
+        function = crypt32.CryptProtectData
+        function.argtypes = [
+            ctypes.POINTER(_DataBlob), wintypes.LPCWSTR, ctypes.POINTER(_DataBlob),
+            ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DataBlob),
+        ]
+        function.restype = wintypes.BOOL
+        success = function(
+            ctypes.byref(input_blob), "Rubber Ring Follower Twitch credentials",
+            ctypes.byref(entropy_blob), None, None, flags, ctypes.byref(output_blob),
+        )
+    else:
+        function = crypt32.CryptUnprotectData
+        function.argtypes = [
+            ctypes.POINTER(_DataBlob), ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(_DataBlob), ctypes.c_void_p, ctypes.c_void_p,
+            wintypes.DWORD, ctypes.POINTER(_DataBlob),
+        ]
+        function.restype = wintypes.BOOL
+        success = function(
+            ctypes.byref(input_blob), None, ctypes.byref(entropy_blob),
+            None, None, flags, ctypes.byref(output_blob),
+        )
+
+    if not success:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    try:
+        return ctypes.string_at(output_blob.pbData, output_blob.cbData)
+    finally:
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
+        kernel32.LocalFree(ctypes.cast(output_blob.pbData, wintypes.HLOCAL))
+
+
+def _protect_text(value: str) -> str:
+    if os.name == "nt":
+        encrypted = _dpapi_transform(value.encode("utf-8"), protect=True)
+        return "dpapi:" + base64.b64encode(encrypted).decode("ascii")
+    return value
+
+
+def _unprotect_text(value: str) -> str:
+    if value.startswith("dpapi:"):
+        encrypted = base64.b64decode(value[6:], validate=True)
+        return _dpapi_transform(encrypted, protect=False).decode("utf-8")
+    return value
+
+
+def _write_private_json(path: Path, payload: dict[str, object]) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    try:
+        temporary.chmod(0o600)
+    except OSError:
+        pass
+    temporary.replace(path)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
 
 
 def load_saved_config() -> dict[str, str]:
     try:
         data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {key: str(value) for key, value in data.items() if value is not None}
+        if not isinstance(data, dict):
+            return {}
+        result = {key: str(value) for key, value in data.items() if value is not None}
+        protected = result.pop("client_secret_protected", "")
+        if protected:
+            result["client_secret"] = _unprotect_text(protected)
+        elif result.get("client_secret") and os.name == "nt":
+            # Migrate older plaintext config files to DPAPI on first read.
+            save_config(result)
+        return result
     except FileNotFoundError:
         pass
-    except (OSError, json.JSONDecodeError):
-        print(f"Warning: Could not read {CONFIG_FILE}; asking for credentials again.")
+    except (OSError, json.JSONDecodeError, ValueError, RuntimeError) as error:
+        print(f"Warning: Could not read/decrypt {CONFIG_FILE}; asking for credentials again: {error}")
     return {}
 
 
 def save_config(config: dict[str, str]) -> None:
-    """Save credentials locally; never place them in the project folder."""
-    temporary = CONFIG_FILE.with_suffix(".tmp")
-    temporary.write_text(json.dumps(config, indent=2), encoding="utf-8")
-    temporary.replace(CONFIG_FILE)
-    try:
-        CONFIG_FILE.chmod(0o600)
-    except OSError:
-        # Windows uses inherited file ACLs; chmod is not meaningful there.
-        pass
+    """Save credentials outside the repository; encrypt the secret with DPAPI on Windows."""
+    client_secret = config.get("client_secret", "")
+    persisted: dict[str, object] = {
+        "client_id": config.get("client_id", ""),
+        "channel": config.get("channel", ""),
+    }
+    if client_secret:
+        if os.name == "nt":
+            persisted["client_secret_protected"] = _protect_text(client_secret)
+        else:
+            # Non-Windows builds remain experimental; restrict the config file to this user.
+            persisted["client_secret"] = client_secret
+    _write_private_json(CONFIG_FILE, persisted)
+
+
+class ProtectedTokenStorageHelper(UserAuthenticationStorageHelper):
+    """Keep OAuth tokens encrypted with DPAPI on Windows and mode 0600 elsewhere."""
+
+    async def _default_auth_gen(self, twitch: Twitch, scopes: list[AuthScope]) -> tuple[str, str]:
+        """Run Twitch's browser flow with its callback server bound to loopback only."""
+        authenticator = UserAuthenticator(
+            twitch,
+            scopes,
+            force_verify=True,
+            host="localhost",
+            port=17563,
+            auth_base_url=self.auth_base_url,
+        )
+        return await authenticator.authenticate()
+
+    def _save_tokens(self, token: str, refresh_token: str) -> None:
+        token_data = json.dumps({"token": token, "refresh": refresh_token}).encode("utf-8")
+        if os.name == "nt":
+            token_data = json.dumps({
+                "storage": "dpapi-v1",
+                "data": base64.b64encode(_dpapi_transform(token_data, protect=True)).decode("ascii"),
+            }).encode("utf-8")
+        temporary = TOKEN_FILE.with_suffix(TOKEN_FILE.suffix + ".tmp")
+        temporary.write_bytes(token_data)
+        try:
+            temporary.chmod(0o600)
+        except OSError:
+            pass
+        temporary.replace(TOKEN_FILE)
+        try:
+            TOKEN_FILE.chmod(0o600)
+        except OSError:
+            pass
+
+    def _load_tokens(self) -> dict[str, str] | None:
+        if not TOKEN_FILE.is_file():
+            return None
+        stored = json.loads(TOKEN_FILE.read_text(encoding="utf-8"))
+        was_protected = isinstance(stored, dict) and stored.get("storage") == "dpapi-v1"
+        if was_protected:
+            encrypted = base64.b64decode(stored["data"], validate=True)
+            stored = json.loads(_dpapi_transform(encrypted, protect=False).decode("utf-8"))
+        if not isinstance(stored, dict) or not stored.get("token") or not stored.get("refresh"):
+            raise ValueError("Saved Twitch token file is incomplete.")
+        result = {"token": str(stored["token"]), "refresh": str(stored["refresh"])}
+        # Migrate legacy plaintext token JSON to the protected format on Windows.
+        if os.name == "nt" and not was_protected:
+            self._save_tokens(result["token"], result["refresh"])
+        return result
+
+    async def _update_stored_tokens(self, token: str, refresh_token: str) -> None:
+        self._save_tokens(token, refresh_token)
+        self.logger.info("Refreshed Twitch tokens saved to the protected local store.")
+
+    async def bind(self) -> None:
+        self.twitch.user_auth_refresh_callback = self._update_stored_tokens
+        try:
+            credentials = self._load_tokens()
+        except Exception as error:
+            self.logger.warning("Saved Twitch token could not be loaded; authorizing again: %s", error)
+            credentials = None
+
+        if credentials is not None:
+            try:
+                await self.twitch.set_user_authentication(
+                    credentials["token"], self._target_scopes, credentials["refresh"]
+                )
+                return
+            except Exception as error:
+                self.logger.info("Saved Twitch token needs reauthorization: %s", error)
+
+        token, refresh_token = await self.auth_generator(self.twitch, self._target_scopes)
+        self._save_tokens(token, refresh_token)
+        await self.twitch.set_user_authentication(token, self._target_scopes, refresh_token)
 
 
 def get_twitch_config() -> dict[str, str]:
@@ -159,7 +341,6 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
 LOGGER = logging.getLogger("rubber_ring.twitch")
-_hide_task: asyncio.Task[None] | None = None
 
 
 # Compact 8x8 pixel-art sprites sent to the Rubber Ring /pixel-map endpoint.
@@ -263,56 +444,41 @@ def send_alert(
     color: str,
     sprite_key: str | None,
     sound_key: str | None,
+    duration: float = ALERT_DURATION,
 ) -> bool:
-    ring_ok = post_json(
-        "/update", {"text": ring_text[:MAX_TEXT_LENGTH], "color": color, "visible": True}
-    )
-    horizontal_ok = post_json(
-        "/horizontal",
-        {
+    """Send the complete alert in one local API request."""
+    pixel_map: dict[str, object] = {"clear": True}
+    if sprite_key and sprite_key in SPRITES:
+        sprite = SPRITES[sprite_key]
+        pixel_map = {
+            "rows": sprite["rows"],
+            "palette": sprite["palette"],
+            "pixel_size": sprite["pixel_size"],
+            "visible": True,
+            "offset_x": 64,
+            "offset_y": -20,
+            "wobble": True,
+        }
+
+    payload: dict[str, object] = {
+        "ring": {
+            "text": ring_text[:MAX_TEXT_LENGTH],
+            "color": color,
+            "visible": True,
+        },
+        "horizontal": {
             "text": horizontal_text[:MAX_TEXT_LENGTH],
             "color": "#FFFFFF",
             "visible": True,
             "offset_x": 0,
             "offset_y": 68,
         },
-    )
-
-    if sprite_key and sprite_key in SPRITES:
-        sprite = SPRITES[sprite_key]
-        post_json(
-            "/pixel-map",
-            {
-                "rows": sprite["rows"],
-                "palette": sprite["palette"],
-                "pixel_size": sprite["pixel_size"],
-                "visible": True,
-                "offset_x": 64,
-                "offset_y": -20,
-                "wobble": True,
-            },
-        )
-    else:
-        post_json("/pixel-map", {"clear": True})
-
+        "pixel_map": pixel_map,
+        "duration": duration,
+    }
     if ENABLE_SOUNDS and sound_key in SOUNDS:
-        post_json("/sound", SOUNDS[sound_key])
-
-    return ring_ok and horizontal_ok
-
-
-def clear_alert() -> None:
-    post_json("/update", {"visible": False})
-    post_json("/horizontal", {"text": "", "visible": False})
-    post_json("/pixel-map", {"clear": True})
-
-
-async def hide_after(delay: float) -> None:
-    try:
-        await asyncio.sleep(delay)
-        await asyncio.to_thread(clear_alert)
-    except asyncio.CancelledError:
-        pass
+        payload["sound"] = SOUNDS[sound_key]
+    return post_json("/overlay", payload)
 
 
 async def notify(
@@ -323,16 +489,11 @@ async def notify(
     sound_key: str | None = None,
     duration: float = ALERT_DURATION,
 ) -> bool:
-    global _hide_task
-    if _hide_task and not _hide_task.done():
-        _hide_task.cancel()
-
-    success = await asyncio.to_thread(
-        send_alert, ring_text, horizontal_text, color, sprite_key, sound_key
+    # The desktop app owns the timeout. Keeping a single timer there avoids a
+    # late Twitch callback clearing a newer alert from another event source.
+    return await asyncio.to_thread(
+        send_alert, ring_text, horizontal_text, color, sprite_key, sound_key, duration
     )
-    if success and duration > 0:
-        _hide_task = asyncio.create_task(hide_after(duration))
-    return success
 
 
 # ---------------------------------------------------------------------------
@@ -395,7 +556,7 @@ async def main() -> int:
     eventsub: EventSubWebsocket | None = None
     try:
         twitch = await Twitch(config["client_id"], config["client_secret"])
-        helper = UserAuthenticationStorageHelper(
+        helper = ProtectedTokenStorageHelper(
             twitch,
             SCOPES,
             storage_path=TOKEN_FILE,
@@ -434,8 +595,6 @@ async def main() -> int:
         LOGGER.exception("Twitch integration stopped because of an error.")
         return 1
     finally:
-        if _hide_task and not _hide_task.done():
-            _hide_task.cancel()
         if eventsub is not None:
             try:
                 await eventsub.stop()

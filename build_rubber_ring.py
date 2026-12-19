@@ -37,6 +37,7 @@ TWITCH_APP_NAME = "RubberRingTwitchAddon"
 TWITCH_PRODUCT_NAME = "Rubber Ring Twitch Add-on"
 TWITCH_FILE_DESCRIPTION = "Twitch EventSub connector for Rubber Ring Follower"
 TWITCH_API_VERSION = "4.6.1"
+NUITKA_VERSION = "4.4.2"
 DEFAULT_VERSION = "1.0.0.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
 SOURCE_FILE = SCRIPT_DIR / "rubber_ring_web.pyw"
@@ -74,9 +75,14 @@ def validate_version(version: str) -> str:
 
 
 def ensure_nuitka(*, skip_install: bool) -> None:
-    """Install Nuitka and one-file compression support when needed."""
+    """Use a pinned Nuitka version so local and CI builds stay reproducible."""
     check = subprocess.run(
-        [sys.executable, "-m", "nuitka", "--version"],
+        [
+            sys.executable,
+            "-c",
+            "import importlib.metadata as metadata, sys; "
+            f"sys.exit(0 if metadata.version('Nuitka') == '{NUITKA_VERSION}' else 1)",
+        ],
         cwd=SCRIPT_DIR,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -87,26 +93,30 @@ def ensure_nuitka(*, skip_install: bool) -> None:
 
     if skip_install:
         raise SystemExit(
-            "Nuitka is not installed for this Python interpreter.\n"
-            f'Install it with: "{sys.executable}" -m pip install --upgrade nuitka zstandard'
+            f"Nuitka {NUITKA_VERSION} is not installed for this Python interpreter.\n"
+            f'Install it with: "{sys.executable}" -m pip install "nuitka=={NUITKA_VERSION}" zstandard'
         )
 
     run(
-        [sys.executable, "-m", "pip", "install", "--upgrade", "nuitka", "zstandard"],
-        description="Installing/updating Nuitka and one-file compression support",
-    )
-    run(
-        [sys.executable, "-m", "nuitka", "--version"],
-        description="Checking Nuitka installation",
+        [
+            sys.executable, "-m", "pip", "install", "--upgrade",
+            f"nuitka=={NUITKA_VERSION}", "zstandard",
+        ],
+        description=f"Installing pinned Nuitka {NUITKA_VERSION} and one-file compression support",
     )
 
 
 def clean_previous_output() -> None:
-    """Remove only the previous distribution directory."""
-    if DIST_DIR.exists():
-        print(f"[build] Removing previous {DIST_DIR}", flush=True)
-        shutil.rmtree(DIST_DIR)
+    """Clean the main app output without deleting a previously built Twitch add-on."""
     DIST_DIR.mkdir(parents=True, exist_ok=True)
+    for child in DIST_DIR.iterdir():
+        if child.resolve() == TWITCH_DIST_DIR.resolve():
+            continue
+        print(f"[build] Removing previous build output: {child}", flush=True)
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
 
 
 def clean_twitch_output() -> None:

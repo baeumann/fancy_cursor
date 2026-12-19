@@ -19,7 +19,6 @@ from pathlib import Path
 import queue
 import re
 import struct
-import tempfile
 import threading
 import tkinter as tk
 import wave
@@ -114,6 +113,13 @@ EXIT_HOTKEY_ID = 0x5252
 
 update_queue: queue.Queue[dict[str, object]] = queue.Queue()
 sound_queue: queue.Queue[dict[str, object] | None] = queue.Queue()
+
+# Combined alerts use a generation token so an expired timer from an older
+# alert can never hide a newer one. The lock also serializes simultaneous API
+# requests and timer callbacks.
+_overlay_alert_lock = threading.RLock()
+_overlay_alert_generation = 0
+_overlay_alert_timer: threading.Timer | None = None
 
 # Additional independently controlled overlay layers. The pixel map is an
 # 8-bit sprite grid: "." is transparent and all other characters use palette colors.
@@ -451,24 +457,16 @@ class SoundPlayer:
                 return
             if winsound is None:
                 continue
-            temp_path: str | None = None
             try:
                 wav_data = _create_sound_wave(
                     list(sound["notes"]), int(sound["step_ms"]), float(sound["volume"])
                 )
-                with tempfile.NamedTemporaryFile(prefix="rubberring_", suffix=".wav", delete=False) as temp_file:
-                    temp_file.write(wav_data)
-                    temp_path = temp_file.name
-                winsound.PlaySound(temp_path, winsound.SND_FILENAME)
+                # winsound accepts a WAV byte buffer directly. This avoids a
+                # temporary file write/read/delete for every notification.
+                winsound.PlaySound(wav_data, winsound.SND_MEMORY)
             except (OSError, RuntimeError, TypeError, ValueError):
                 # Audio is optional; a sound failure must never interrupt the overlay.
                 pass
-            finally:
-                if temp_path:
-                    try:
-                        os.unlink(temp_path)
-                    except OSError:
-                        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1212,6 +1210,81 @@ def _set_visual_state(state: dict[str, object], payload: object, normalizer) -> 
     return copy.deepcopy(updated)
 
 
+def _expire_overlay_alert(generation: int) -> None:
+    """Queue a clear only if this timer still belongs to the newest alert."""
+    global _overlay_alert_timer
+    with _overlay_alert_lock:
+        if generation != _overlay_alert_generation:
+            return
+        _overlay_alert_timer = None
+        update_queue.put({"action": "overlay_clear", "generation": generation})
+
+
+def queue_overlay_alert(payload: object) -> dict[str, object]:
+    """Validate and queue all visual/audio layers as one timed alert."""
+    global _overlay_alert_generation, _overlay_alert_timer
+
+    if not isinstance(payload, dict):
+        raise ValueError("The request body must be a JSON object.")
+
+    ring_payload = payload.get("ring", {"visible": True})
+    horizontal_payload = payload.get("horizontal", {"visible": True})
+    pixel_payload = payload.get("pixel_map", {"clear": True})
+    sound_payload = payload.get("sound")
+
+    raw_duration = payload.get("duration", 6.0)
+    if isinstance(raw_duration, bool) or not isinstance(raw_duration, (int, float)):
+        raise ValueError("duration must be a number between 0 and 120 seconds.")
+    duration = float(raw_duration)
+    if not math.isfinite(duration) or not 0 <= duration <= 120:
+        raise ValueError("duration must be between 0 and 120 seconds.")
+
+    ring_update = normalize_update_payload(ring_payload)
+    if sound_payload is not None:
+        if winsound is None:
+            raise ValueError("Sound playback is available only in the Windows application.")
+        normalized_sound = normalize_sound_payload(sound_payload)
+    else:
+        normalized_sound = None
+
+    # Keep concurrent API callers in order while taking snapshots of the
+    # current visual configuration and replacing the existing expiry timer.
+    with _overlay_alert_lock:
+        with _visual_state_lock:
+            next_horizontal = normalize_horizontal_payload(horizontal_payload, horizontal_state)
+            next_pixel_map = normalize_pixel_map_payload(pixel_payload, pixel_map_state)
+            horizontal_state.clear()
+            horizontal_state.update(copy.deepcopy(next_horizontal))
+            pixel_map_state.clear()
+            pixel_map_state.update(copy.deepcopy(next_pixel_map))
+
+        _overlay_alert_generation += 1
+        generation = _overlay_alert_generation
+
+        if _overlay_alert_timer is not None:
+            _overlay_alert_timer.cancel()
+            _overlay_alert_timer = None
+
+        update_queue.put({
+            "action": "overlay_alert",
+            "generation": generation,
+            "ring": ring_update,
+            "horizontal": copy.deepcopy(next_horizontal),
+            "pixel_map": copy.deepcopy(next_pixel_map),
+        })
+
+        if normalized_sound is not None:
+            sound_queue.put(normalized_sound)
+
+        if duration > 0:
+            timer = threading.Timer(duration, _expire_overlay_alert, args=(generation,))
+            timer.daemon = True
+            _overlay_alert_timer = timer
+            timer.start()
+
+    return {"queued": True, "generation": generation, "duration": duration}
+
+
 # ---------------------------------------------------------------------------
 # HTTP server
 # ---------------------------------------------------------------------------
@@ -1329,6 +1402,15 @@ class RingAPIHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"status": "shutting down"})
             return
 
+        if path == "/overlay":
+            try:
+                payload = self._read_json()
+                result = queue_overlay_alert(payload)
+                self._send_json(202, result)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+                self._send_json(400, {"error": str(error)})
+            return
+
         if path == "/update":
             try:
                 payload = self._read_json()
@@ -1429,6 +1511,8 @@ class RingNode:
     velocity_x: float
     velocity_y: float
     base_angle: float
+    cos_base_angle: float
+    sin_base_angle: float
     stiffness: float
     last_drawn_x: float
     last_drawn_y: float
@@ -1525,6 +1609,7 @@ class RubberRingFollower:
         self.sound_player = SoundPlayer()
         self.sound_player.start()
         self.is_closing = False
+        self.active_overlay_generation = 0
         self.toast_items: list[int] = []
         self.toast_after_id: str | None = None
 
@@ -1793,6 +1878,8 @@ class RubberRingFollower:
                     velocity_x=0.0,
                     velocity_y=0.0,
                     base_angle=angle,
+                    cos_base_angle=math.cos(angle),
+                    sin_base_angle=math.sin(angle),
                     stiffness=stiffness,
                     last_drawn_x=x,
                     last_drawn_y=y,
@@ -1998,6 +2085,48 @@ class RubberRingFollower:
             if command.get("action") == "shutdown":
                 self.close()
                 return True
+            if command.get("action") == "overlay_alert":
+                ring = command.get("ring")
+                horizontal = command.get("horizontal")
+                pixel_map = command.get("pixel_map")
+                if isinstance(ring, dict):
+                    if "text" in ring:
+                        self.current_text = str(ring["text"])
+                    if "color" in ring:
+                        self.current_color = str(ring["color"])
+                    if "visible" in ring:
+                        self.visible = bool(ring["visible"])
+                self.active_overlay_generation = int(command.get("generation", 0))
+                self._rebuild_ring()
+                if isinstance(horizontal, dict):
+                    self.horizontal_config = copy.deepcopy(horizontal)
+                    self._rebuild_horizontal_text()
+                if isinstance(pixel_map, dict):
+                    self.pixel_map_config = copy.deepcopy(pixel_map)
+                    self._rebuild_pixel_map()
+                continue
+            if command.get("action") == "overlay_clear":
+                generation = int(command.get("generation", -1))
+                if generation != self.active_overlay_generation:
+                    continue  # An older alert expired after a newer one arrived.
+                self.visible = False
+                for node in self.nodes:
+                    for canvas_id in node.canvas_ids:
+                        self.canvas.itemconfigure(canvas_id, state="hidden")
+                self.horizontal_config = normalize_horizontal_payload(
+                    {"visible": False}, self.horizontal_config
+                )
+                self.pixel_map_config = normalize_pixel_map_payload(
+                    {"clear": True}, self.pixel_map_config
+                )
+                self._rebuild_horizontal_text()
+                self._rebuild_pixel_map()
+                with _visual_state_lock:
+                    horizontal_state.clear()
+                    horizontal_state.update(copy.deepcopy(self.horizontal_config))
+                    pixel_map_state.clear()
+                    pixel_map_state.update(copy.deepcopy(self.pixel_map_config))
+                continue
             if command.get("action") == "alert":
                 alert = command.get("alert")
                 if isinstance(alert, dict):
@@ -2067,12 +2196,16 @@ class RubberRingFollower:
 
         if ring_active:
             self.angle_offset += SPIN_SPEED
-            cosine = math.cos
-            sine = math.sin
+            cos_offset = math.cos(self.angle_offset)
+            sin_offset = math.sin(self.angle_offset)
             for node in self.nodes:
-                angle = node.base_angle + self.angle_offset
-                target_x = mouse_x + RING_RADIUS * cosine(angle)
-                target_y = mouse_y + RING_RADIUS * sine(angle)
+                # Rotate cached base-angle vectors; avoid two trig calls per glyph.
+                target_x = mouse_x + RING_RADIUS * (
+                    node.cos_base_angle * cos_offset - node.sin_base_angle * sin_offset
+                )
+                target_y = mouse_y + RING_RADIUS * (
+                    node.sin_base_angle * cos_offset + node.cos_base_angle * sin_offset
+                )
                 velocity_x = (node.velocity_x + (target_x - node.x) * node.stiffness) * DAMPING
                 velocity_y = (node.velocity_y + (target_y - node.y) * node.stiffness) * DAMPING
                 node.x += velocity_x
@@ -2107,6 +2240,11 @@ class RubberRingFollower:
             self.browser_open_timer = None
         self.scheduler.stop()
         self.sound_player.stop()
+        with _overlay_alert_lock:
+            global _overlay_alert_timer
+            if _overlay_alert_timer is not None:
+                _overlay_alert_timer.cancel()
+                _overlay_alert_timer = None
         self._clear_alert_toast()
         if self.http_server is not None:
             self.http_server.shutdown()

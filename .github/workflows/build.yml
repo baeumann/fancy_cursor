@@ -35,18 +35,50 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+
+      - name: Restore Nuitka compilation cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/nuitka-cache
+            ${{ runner.temp }}/ccache
+          key: nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.2-main-${{ github.sha }}
+          restore-keys: |
+            nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.2-main-
+
+      - name: Restore pip download cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/pip-cache
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py312-main-${{ github.sha }}
+          restore-keys: |
+            pip-${{ runner.os }}-${{ runner.arch }}-py312-main-
+
+      - name: Configure build cache directories
+        shell: bash
+        run: |
+          echo "NUITKA_CACHE_DIR=$RUNNER_TEMP/nuitka-cache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          echo "PIP_CACHE_DIR=$RUNNER_TEMP/pip-cache" >> "$GITHUB_ENV"
 
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential patchelf ccache tk-dev tcl-dev
+          ccache -M 500M
+
+      - name: Install macOS compiler cache
+        if: matrix.platform == 'macos'
+        run: |
+          brew install ccache
+          ccache -M 500M
 
       - name: Verify Tkinter
         run: python -c "import tkinter; print('Tk', tkinter.TkVersion)"
@@ -85,7 +117,7 @@ jobs:
           ls -lah package
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.artifact }}-${{ runner.arch }}
           path: package/
@@ -114,18 +146,50 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+
+      - name: Restore Nuitka compilation cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/nuitka-cache
+            ${{ runner.temp }}/ccache
+          key: nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.2-twitch-${{ github.sha }}
+          restore-keys: |
+            nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.2-twitch-
+
+      - name: Restore pip download cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/pip-cache
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py312-twitch-${{ github.sha }}
+          restore-keys: |
+            pip-${{ runner.os }}-${{ runner.arch }}-py312-twitch-
+
+      - name: Configure build cache directories
+        shell: bash
+        run: |
+          echo "NUITKA_CACHE_DIR=$RUNNER_TEMP/nuitka-cache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          echo "PIP_CACHE_DIR=$RUNNER_TEMP/pip-cache" >> "$GITHUB_ENV"
 
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential patchelf ccache
+          ccache -M 500M
+
+      - name: Install macOS compiler cache
+        if: matrix.platform == 'macos'
+        run: |
+          brew install ccache
+          ccache -M 500M
 
       - name: Build Twitch add-on executable
         run: python build_rubber_ring.py --twitch-addon --version 1.0.0.0
@@ -155,7 +219,7 @@ jobs:
           ls -lah package
 
       - name: Upload Twitch add-on artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.artifact }}-${{ runner.arch }}
           path: package/
@@ -174,13 +238,13 @@ jobs:
       # Jobs run on separate fresh runners. Check out the tagged repository here
       # because `gh release create --verify-tag` invokes Git to verify the tag.
       - name: Check out repository and release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
 
       - name: Download all platform build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: RubberRing*
           path: release-assets

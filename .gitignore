@@ -4,12 +4,17 @@ __pycache__/
 .venv/
 venv/
 
-# Nuitka build output
+# Nuitka build output and local compiler caches
 build/
 dist/
 *.build/
 *.dist/
 *.onefile-build/
+.nuitka-cache/
+.ccache/
+.pytest_cache/
+.ruff_cache/
+*.tmp
 
 # Local credentials and Twitch tokens (never commit these)
 .env
