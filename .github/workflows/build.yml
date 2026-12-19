@@ -101,6 +101,14 @@ jobs:
       contents: write
 
     steps:
+      # Jobs run on separate fresh runners. Check out the tagged repository here
+      # because `gh release create --verify-tag` invokes Git to verify the tag.
+      - name: Check out repository and release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
       - name: Download platform build artifacts
         uses: actions/download-artifact@v4
         with:
