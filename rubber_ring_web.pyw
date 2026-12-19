@@ -1857,16 +1857,22 @@ class RubberRingFollower:
 
         foreground_ids: list[int] = []
         for (x, y, _angle, _stiffness), character in zip(positions, self.current_text):
-            foreground_ids.append(
-                self.canvas.create_text(
-                    x,
-                    y,
-                    text=character,
-                    font=FONT,
-                    fill=self.current_color,
-                    state=item_state,
-                )
+            foreground_id = self.canvas.create_text(
+                x,
+                y,
+                text=character,
+                font=FONT,
+                fill=self.current_color,
+                state=item_state,
             )
+            foreground_ids.append(foreground_id)
+
+        # Explicitly raise the colored glyphs above every outline copy.  This
+        # matters on Windows layered/transparent Tk windows: relying only on
+        # creation order can leave the dark outline visible while the fill is
+        # obscured after a redraw or color-only update.
+        for foreground_id in foreground_ids:
+            self.canvas.tag_raise(foreground_id)
 
         for index, (x, y, angle, stiffness) in enumerate(positions):
             canvas_ids = tuple(shadow_ids_by_node[index] + [foreground_ids[index]])
@@ -2161,13 +2167,15 @@ class RubberRingFollower:
                     self.visible = new_visibility
                     visibility_changed = True
 
-        if needs_rebuild:
+        # Rebuild on text or color changes instead of only mutating the fill
+        # in place.  The ring contains multiple outline canvas items per glyph;
+        # rebuilding guarantees that each colored foreground is restored to
+        # the top of the stacking order and that the Windows color-key layer
+        # is repainted consistently.
+        if needs_rebuild or color_changed:
             self._rebuild_ring()
             return True
 
-        if color_changed:
-            for node in self.nodes:
-                self.canvas.itemconfigure(node.canvas_ids[-1], fill=self.current_color)
         if visibility_changed:
             state = "normal" if self.visible else "hidden"
             for node in self.nodes:
