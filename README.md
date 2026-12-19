@@ -53,7 +53,24 @@ py build_rubber_ring.py --version 1.2.0.0
 
 **Local build and automatic build are separate:** local builds target the computer you're using. GitHub Actions builds on native Windows, macOS, and Linux runners when you push to `main`/`master`, create a `v*` tag, or manually start the workflow from the GitHub Actions tab.
 
-The current desktop overlay uses Windows cursor/window APIs, so Windows is the only supported runtime. The macOS and Linux workflow artifacts are experimental compile checks, not usable cursor-overlay releases yet.
+### Automatic GitHub Releases (with downloadable binaries)
+
+A normal push to `main` or `master` creates downloadable build artifacts in the GitHub Actions run. It does not create a Release.
+
+To create a GitHub Release with the compiled files attached, push a version tag:
+
+```bash
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+After the builds finish, the workflow automatically creates and publishes a GitHub Release named `Rubber Ring Follower v1.0.1` and attaches the platform packages. GitHub also provides its usual source-code ZIP and TAR.GZ archives. You do **not** need to create the Release manually in the GitHub website.
+
+You can also use **Actions → Build and Release Rubber Ring Follower → Run workflow** and select a `v*` tag. Running it on a branch builds temporary Actions artifacts only; running it on a version tag also publishes/updates that tag's Release.
+
+The workflow creates the release with its assets before publishing it. This is important for repositories with immutable releases, where assets cannot be added after publication. If you already published a source-only release for a tag and GitHub prevents adding assets, create a new version tag (for example `v1.0.1`) after pushing the updated workflow. The existing published release may be immutable.
+
+The Windows package is the supported application. macOS and Linux packages are experimental compile checks, not usable cursor-overlay releases yet, because the current desktop overlay still uses Windows cursor/window APIs.
 
 ## 3. Set up Twitch once
 

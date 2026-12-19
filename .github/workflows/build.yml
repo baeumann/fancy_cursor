@@ -1,4 +1,4 @@
-name: Build Rubber Ring Follower
+name: Build and Release Rubber Ring Follower
 
 on:
   push:
@@ -13,6 +13,9 @@ jobs:
   build:
     name: ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
+    # Windows is the supported runtime. macOS/Linux are compile-only checks
+    # until their native overlay backends are implemented.
+    continue-on-error: ${{ matrix.platform != 'windows' }}
     strategy:
       fail-fast: false
       matrix:
@@ -56,11 +59,90 @@ jobs:
         if: matrix.platform != 'windows'
         run: python build_rubber_ring.py --experimental-nonwindows-build --version 1.0.0.0
 
-      - name: Upload compiled artifact
+      - name: Package build output for download and release
+        shell: bash
+        run: |
+          mkdir -p package
+          case "${{ matrix.platform }}" in
+            windows)
+              test -f "dist/RubberRingFollower.exe"
+              cp "dist/RubberRingFollower.exe" "package/RubberRingFollower-windows-${{ runner.arch }}.exe"
+              ;;
+            macos)
+              app_path="$(find dist -maxdepth 3 -type d -name '*.app' -print -quit)"
+              if [[ -n "$app_path" ]]; then
+                ditto -c -k --sequesterRsrc --keepParent "$app_path" \
+                  "package/RubberRingFollower-macos-${{ runner.arch }}.zip"
+              else
+                ditto -c -k --sequesterRsrc --keepParent dist \
+                  "package/RubberRingFollower-macos-${{ runner.arch }}.zip"
+              fi
+              ;;
+            linux)
+              tar -czf "package/RubberRingFollower-linux-${{ runner.arch }}.tar.gz" -C dist .
+              ;;
+          esac
+          ls -lah package
+
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}-${{ runner.arch }}
-          path: dist/
+          path: package/
           if-no-files-found: error
-          include-hidden-files: true
           retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release with binaries
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download platform build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: RubberRingFollower-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update release and attach binaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          assets=(release-assets/*)
+          if (( ${#assets[@]} == 0 )); then
+            echo "::error::No platform build packages were downloaded."
+            exit 1
+          fi
+
+          echo "Release assets for $TAG:"
+          printf ' - %s\n' "${assets[@]}"
+
+          # If a draft already exists (for example, after a failed publish step),
+          # finish it. If a published release exists, try to add assets; GitHub
+          # may reject that when immutable releases are enabled.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"
+            if [[ "$is_draft" == "true" ]]; then
+              gh release upload "$TAG" "${assets[@]}" --clobber
+              gh release edit "$TAG" --draft=false
+            else
+              if ! gh release upload "$TAG" "${assets[@]}" --clobber; then
+                echo "::error::Release $TAG is already published and may be immutable. Push a new version tag (for example v1.0.1) to create a release with binaries included."
+                exit 1
+              fi
+            fi
+          else
+            # gh release create uploads the files to a draft first, then publishes
+            # it with all assets attached, which is compatible with immutable releases.
+            gh release create "$TAG" "${assets[@]}" \
+              --title "Rubber Ring Follower $TAG" \
+              --generate-notes \
+              --verify-tag
+          fi
