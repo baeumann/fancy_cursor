@@ -1,0 +1,25 @@
+# Python cache and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Nuitka build output
+build/
+dist/
+*.build/
+*.dist/
+*.onefile-build/
+
+# Local credentials and Twitch tokens (never commit these)
+.env
+.env.*
+!.env.example
+data/
+twitch_config.json
+twitch_user_token.json
+
+# Logs and local OS metadata
+*.log
+.DS_Store
+Thumbs.db

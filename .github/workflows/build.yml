@@ -1,0 +1,66 @@
+name: Build Rubber Ring Follower
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: windows
+            label: Windows x64
+            artifact: RubberRingFollower-windows
+          - runner: macos-latest
+            platform: macos
+            label: macOS (experimental compile only)
+            artifact: RubberRingFollower-macos-experimental
+          - runner: ubuntu-24.04
+            platform: linux
+            label: Linux x64 (experimental compile only)
+            artifact: RubberRingFollower-linux-experimental
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential patchelf ccache tk-dev tcl-dev
+
+      - name: Verify Tkinter
+        run: python -c "import tkinter; print('Tk', tkinter.TkVersion)"
+
+      - name: Build Windows executable
+        if: matrix.platform == 'windows'
+        run: python build_rubber_ring.py --version 1.0.0.0
+
+      - name: Build macOS/Linux experimental artifact
+        if: matrix.platform != 'windows'
+        run: python build_rubber_ring.py --experimental-nonwindows-build --version 1.0.0.0
+
+      - name: Upload compiled artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}-${{ runner.arch }}
+          path: dist/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14
