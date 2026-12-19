@@ -545,7 +545,10 @@ HTML_UI = r"""<!DOCTYPE html>
     .delete:hover { background: #603737; }
     .empty { margin-top: 18px; padding: 17px; border: 1px dashed #46515a; border-radius: 10px; color: #aab3bb; text-align: center; font-size: .86rem; }
     .footer { margin-top: 12px; color: #89949c; font-size: .78rem; line-height: 1.5; }
-    .quit { margin-top: 16px; background: #442626; color: #ffdede; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .topbar-copy { min-width: 0; }
+    .topbar-hint { margin: 5px 0 0; color: #aab3bb; font-size: .82rem; line-height: 1.4; }
+    .quit { flex: 0 0 auto; min-height: 44px; padding: 10px 17px; background: #442626; color: #ffdede; }
     .quit:hover { background: #603030; }
     textarea { width: 100%; min-height: 132px; padding: 11px; resize: vertical; border: 1px solid #414a52; border-radius: 8px; outline: none; background: #262c31; color: #fff; font: 13px/1.5 Consolas, monospace; }
     textarea:focus { border-color: #00ffaa; box-shadow: 0 0 0 2px rgb(0 255 170 / 12%); }
@@ -558,13 +561,80 @@ HTML_UI = r"""<!DOCTYPE html>
       .form-grid { grid-template-columns: 1fr 120px; gap: 0 8px; }
       .alert-item { align-items: flex-start; }
       .alert-actions { flex-direction: column; }
+      .topbar { align-items: stretch; flex-wrap: wrap; }
+      .topbar .quit { width: 100%; }
     }
   </style>
 </head>
 <body>
   <main class="layout">
+    <section class="card topbar" aria-label="Application controls">
+      <div class="topbar-copy">
+        <h1>Cursor Ring Controller</h1>
+        <p class="topbar-hint">Manage reminders or close the overlay.</p>
+      </div>
+            <button class="quit" id="quit-button" type="button">Quit overlay</button>
+    </section>
+
     <section class="card">
-      <h1>Cursor Ring Controller</h1>
+      <div class="section-heading">
+        <h2>Reminders</h2>
+        <span class="count" id="alert-count">0 reminders</span>
+      </div>
+      <p class="subtle">Set reminders for meals, breaks, laundry, or anything else. The overlay displays a notification at the scheduled time.</p>
+
+      <form id="alert-form">
+        <div class="form-grid">
+          <div>
+            <label for="alert-title">What should I remind you?</label>
+            <input id="alert-title" type="text" maxlength="80" placeholder="e.g. Eat lunch" required>
+          </div>
+          <div>
+            <label for="alert-time">Time</label>
+            <input id="alert-time" type="time" value="12:00" required>
+          </div>
+          <div class="wide">
+            <label for="alert-repeat">Repeat</label>
+            <select id="alert-repeat">
+              <option value="daily">Every day</option>
+              <option value="weekdays">Weekdays (Mon–Fri)</option>
+              <option value="once">One time only</option>
+            </select>
+          </div>
+          <div class="wide">
+            <label for="alert-sound">Notification sound</label>
+            <select id="alert-sound">
+              <option value="soothing">Soothing (default)</option>
+              <option value="chime">Soft chime</option>
+              <option value="soft">Soft pulse</option>
+              <option value="success">Success</option>
+              <option value="alert">Alert</option>
+            </select>
+          </div>
+          <div class="wide date-wrap" id="date-wrap" hidden>
+            <label for="alert-date">Date</label>
+            <input id="alert-date" type="date">
+          </div>
+        </div>
+        <div class="controls">
+          <button class="primary" type="submit">Add reminder</button>
+        </div>
+      </form>
+
+      <div class="quick-reminders" aria-label="Reminder examples">
+        <button type="button" data-title="Eat something" data-time="12:00">+ Food · 12:00</button>
+        <button type="button" data-title="Take a break" data-time="15:00">+ Break · 15:00</button>
+        <button type="button" data-title="Do the laundry" data-time="19:00">+ Laundry · 19:00</button>
+      </div>
+
+      <ul id="alert-list" aria-live="polite"></ul>
+      <div id="alert-empty" class="empty">No reminders yet. Add one above to get started.</div>
+      <div id="alert-status" role="status" aria-live="polite"></div>
+      <div class="footer">Reminders are stored on this PC and checked while the overlay is running. One-time reminders automatically mark themselves as done.</div>
+    </section>
+
+    <section class="card">
+      <div class="section-heading"><h2>Cursor ring</h2></div>
       <p class="subtle">Customize the text that follows your cursor. A dark outline is added automatically to keep it readable over bright backgrounds.</p>
 
       <label for="ring-text">Ring text</label>
@@ -649,68 +719,6 @@ HTML_UI = r"""<!DOCTYPE html>
       <div id="sound-status" role="status" aria-live="polite"></div>
     </section>
 
-    <section class="card">
-      <div class="section-heading">
-        <h2>Reminders</h2>
-        <span class="count" id="alert-count">0 reminders</span>
-      </div>
-      <p class="subtle">Set reminders for meals, breaks, laundry, or anything else. The overlay displays a notification at the scheduled time.</p>
-
-      <form id="alert-form">
-        <div class="form-grid">
-          <div>
-            <label for="alert-title">What should I remind you?</label>
-            <input id="alert-title" type="text" maxlength="80" placeholder="e.g. Eat lunch" required>
-          </div>
-          <div>
-            <label for="alert-time">Time</label>
-            <input id="alert-time" type="time" value="12:00" required>
-          </div>
-          <div class="wide">
-            <label for="alert-repeat">Repeat</label>
-            <select id="alert-repeat">
-              <option value="daily">Every day</option>
-              <option value="weekdays">Weekdays (Mon–Fri)</option>
-              <option value="once">One time only</option>
-            </select>
-          </div>
-          <div class="wide">
-            <label for="alert-sound">Notification sound</label>
-            <select id="alert-sound">
-              <option value="soothing">Soothing (default)</option>
-              <option value="chime">Soft chime</option>
-              <option value="soft">Soft pulse</option>
-              <option value="success">Success</option>
-              <option value="alert">Alert</option>
-            </select>
-          </div>
-          <div class="wide date-wrap" id="date-wrap" hidden>
-            <label for="alert-date">Date</label>
-            <input id="alert-date" type="date">
-          </div>
-        </div>
-        <div class="controls">
-          <button class="primary" type="submit">Add reminder</button>
-        </div>
-      </form>
-
-      <div class="quick-reminders" aria-label="Reminder examples">
-        <button type="button" data-title="Eat something" data-time="12:00">+ Food · 12:00</button>
-        <button type="button" data-title="Take a break" data-time="15:00">+ Break · 15:00</button>
-        <button type="button" data-title="Do the laundry" data-time="19:00">+ Laundry · 19:00</button>
-      </div>
-
-      <ul id="alert-list" aria-live="polite"></ul>
-      <div id="alert-empty" class="empty">No reminders yet. Add one above to get started.</div>
-      <div id="alert-status" role="status" aria-live="polite"></div>
-      <div class="footer">Reminders are stored on this PC and checked while the overlay is running. One-time reminders automatically mark themselves as done.</div>
-    </section>
-
-    <section class="card">
-      <div class="section-heading"><h2>Application</h2></div>
-      <p class="subtle">The app now has a Windows taskbar entry. You can close it from the taskbar, use <strong>Ctrl + Alt + F12</strong> anywhere, or use the button below. Closing the overlay also stops reminder checks; saved reminders remain available next time.</p>
-      <button class="quit" id="quit-button" type="button">Quit overlay</button>
-    </section>
   </main>
 
   <script>
