@@ -29,6 +29,8 @@ The app starts the local API and opens the control panel automatically:
 
 `http://127.0.0.1:8765`
 
+**Closing the main application:** The overlay now has a Windows taskbar entry. You can close it from the taskbar, click **Quit overlay** in the browser control panel, or press **Ctrl + Alt + F12** anywhere. The global shortcut is useful because the transparent cursor overlay itself does not have a normal title bar. The app releases the shortcut and stops its local API, reminder scheduler, and sound worker during shutdown.
+
 The overlay API listens on localhost only. Do not expose port `8765` to the internet or an untrusted network.
 
 ## 2. Build the executable locally
@@ -109,7 +111,7 @@ The Twitch listener is a separate process. Start Rubber Ring Follower first and 
    .\dist\twitch-addon\RubberRingTwitchAddon.exe
    ```
 
-5. On first run, enter your Twitch Client ID, Client Secret, and channel login. The Client Secret input is hidden. Your browser opens so you can authorize the requested Twitch permissions. The compiled add-on behaves the same way and keeps its terminal open for logs and Ctrl+C shutdown.
+5. On first run, enter your Twitch Client ID, Client Secret, and channel login. The Client Secret input is hidden. Your browser opens so you can authorize the requested Twitch permissions. The compiled add-on behaves the same way and keeps a visible terminal window on Windows. Close that console window with its **X** button or press **Ctrl + C** to stop the Twitch listener. If launched from an existing terminal, the listener uses that terminal window.
 
 The credentials and OAuth token are saved outside this repository in your user profile:
 

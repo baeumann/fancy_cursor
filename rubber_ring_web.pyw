@@ -98,8 +98,19 @@ SM_CYVIRTUALSCREEN = 79
 GWL_EXSTYLE = -20
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
 WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
+
+# Global emergency-exit shortcut. The overlay is click-through and borderless,
+# so it must remain closable even when its browser panel is not open.
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
+VK_F12 = 0x7B
+WM_HOTKEY = 0x0312
+WM_QUIT = 0x0012
+EXIT_HOTKEY_ID = 0x5252
 
 update_queue: queue.Queue[dict[str, object]] = queue.Queue()
 sound_queue: queue.Queue[dict[str, object] | None] = queue.Queue()
@@ -699,7 +710,7 @@ HTML_UI = r"""<!DOCTYPE html>
 
     <section class="card">
       <div class="section-heading"><h2>Application</h2></div>
-      <p class="subtle">Closing the overlay also stops reminder checks. Your saved reminders will still be there the next time you start the app.</p>
+      <p class="subtle">The app now has a Windows taskbar entry. You can close it from the taskbar, use <strong>Ctrl + Alt + F12</strong> anywhere, or use the button below. Closing the overlay also stops reminder checks; saved reminders remain available next time.</p>
       <button class="quit" id="quit-button" type="button">Quit overlay</button>
     </section>
   </main>
@@ -1487,6 +1498,11 @@ class RubberRingFollower:
         self.canvas.pack(fill="both", expand=True)
 
         self._configure_overlay_window()
+        self.hotkey_thread: threading.Thread | None = None
+        self.hotkey_thread_id: int | None = None
+        self.hotkey_registered = False
+        self.hotkey_ready = threading.Event()
+        self._start_global_exit_hotkey()
         self.cursor_point = wintypes.POINT()
         self.get_cursor_pos = self.user32.GetCursorPos
         self.get_cursor_pos.argtypes = [ctypes.POINTER(wintypes.POINT)]
@@ -1523,7 +1539,7 @@ class RubberRingFollower:
         self.root.mainloop()
 
     def _configure_overlay_window(self) -> None:
-        """Make the Tk window transparent, click-through, and absent from the taskbar."""
+        """Make the overlay transparent and click-through, but keep a taskbar entry."""
         self.root.update_idletasks()
 
         # Declare pointer-sized Win32 handle signatures explicitly. This avoids
@@ -1538,8 +1554,28 @@ class RubberRingFollower:
         hwnd = self.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
         self.overlay_hwnd = hwnd
         style = self.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        # WS_EX_TOOLWINDOW suppresses the taskbar button. Clear it explicitly,
+        # then force WS_EX_APPWINDOW so users can find and close the overlay
+        # from the Windows taskbar even though the visual layer is borderless.
+        style &= ~WS_EX_TOOLWINDOW
+        style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_APPWINDOW | WS_EX_NOACTIVATE
         self.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+
+        self.user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        self.user32.ShowWindow.restype = wintypes.BOOL
+        self.user32.ShowWindow(hwnd, 0)  # SW_HIDE while changing taskbar styles
+        self.user32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        self.user32.SetWindowPos.restype = wintypes.BOOL
+        self.user32.SetWindowPos(
+            hwnd,
+            wintypes.HWND(-1),  # HWND_TOPMOST
+            0, 0, 0, 0,
+            0x0001 | 0x0002 | 0x0010 | 0x0020 | 0x0040,
+            # NOSIZE | NOMOVE | NOACTIVATE | FRAMECHANGED | SHOWWINDOW
+        )
 
         self.user32.RedrawWindow.argtypes = [
             wintypes.HWND,
@@ -1550,6 +1586,84 @@ class RubberRingFollower:
         self.user32.RedrawWindow.restype = wintypes.BOOL
         self.user32.UpdateWindow.argtypes = [wintypes.HWND]
         self.user32.UpdateWindow.restype = wintypes.BOOL
+
+    def _start_global_exit_hotkey(self) -> None:
+        """Register Ctrl+Alt+F12 on a dedicated message-loop thread."""
+        self.hotkey_thread = threading.Thread(
+            target=self._global_exit_hotkey_loop,
+            name="RubberRingExitHotkey",
+            daemon=True,
+        )
+        self.hotkey_thread.start()
+        # Avoid a close/start race: let the listener create its message queue
+        # before the application can be asked to shut down.
+        self.hotkey_ready.wait(timeout=2.0)
+
+    def _global_exit_hotkey_loop(self) -> None:
+        """Listen for the global exit shortcut without stealing keyboard focus."""
+        user32 = self.user32
+        kernel32 = ctypes.windll.kernel32
+
+        user32.RegisterHotKey.argtypes = [
+            wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT,
+        ]
+        user32.RegisterHotKey.restype = wintypes.BOOL
+        user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.UnregisterHotKey.restype = wintypes.BOOL
+        user32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT,
+        ]
+        user32.GetMessageW.restype = ctypes.c_int
+        user32.PeekMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT,
+            wintypes.UINT, wintypes.UINT,
+        ]
+        user32.PeekMessageW.restype = wintypes.BOOL
+        user32.PostThreadMessageW.argtypes = [
+            wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        ]
+        user32.PostThreadMessageW.restype = wintypes.BOOL
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        self.hotkey_thread_id = int(kernel32.GetCurrentThreadId())
+        message = wintypes.MSG()
+        # Ensure this thread has a message queue before the main thread can
+        # post WM_QUIT during a normal application shutdown.
+        user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)
+
+        modifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
+        self.hotkey_registered = bool(
+            user32.RegisterHotKey(None, EXIT_HOTKEY_ID, modifiers, VK_F12)
+        )
+        self.hotkey_ready.set()
+        if not self.hotkey_registered:
+            return
+
+        try:
+            while True:
+                result = user32.GetMessageW(ctypes.byref(message), None, 0, 0)
+                if result <= 0:
+                    break
+                if message.message == WM_HOTKEY and int(message.wParam) == EXIT_HOTKEY_ID:
+                    # Tkinter must be modified on its own thread; the animation
+                    # loop consumes this queue item and performs normal cleanup.
+                    update_queue.put({"action": "shutdown"})
+                    break
+        finally:
+            user32.UnregisterHotKey(None, EXIT_HOTKEY_ID)
+            self.hotkey_registered = False
+
+    def _stop_global_exit_hotkey(self) -> None:
+        """Release the hotkey listener and wake its message loop."""
+        if self.hotkey_thread_id is None:
+            return
+        try:
+            self.user32.PostThreadMessageW(
+                self.hotkey_thread_id, WM_QUIT, 0, 0,
+            )
+        except (AttributeError, OSError):
+            pass
+        self.hotkey_thread_id = None
 
     def _flush_overlay_paint(self) -> None:
         """Force Tk and Windows to repaint the transparent overlay immediately.
@@ -1986,6 +2100,7 @@ class RubberRingFollower:
         if self.is_closing:
             return
         self.is_closing = True
+        self._stop_global_exit_hotkey()
 
         if self.browser_open_timer is not None:
             self.browser_open_timer.cancel()
