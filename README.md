@@ -26,6 +26,12 @@ The overlay can be closed from the browser panel, from its Windows taskbar entry
 
 ## GPU-accelerated cursor renderer
 
+ The GPU backend uses Pyglet 2.1.19. Pyglet 2.1 expects the `weight` argument (`"bold"` or `"normal"`) when constructing text labels; the renderer uses that API so bold text works with the pinned Pyglet version.
+
+
+ The GPU renderer uses Pyglet 2.1.19. Pyglet 2.1 uses the `weight` font option (for example, `weight="bold"`) rather than the older `bold` constructor argument. The bundled renderer uses the Pyglet 2.1 API.
+
+
 On Windows the overlay now tries a batched Pyglet/OpenGL renderer first. Ring text, outlines, pixel-map cells, chat bubbles, reminder cards and audio-visualizer cells are retained and drawn in batches, instead of asking Tkinter to repaint each canvas object individually. The OpenGL driver handles the drawing where hardware acceleration is available; the actual cursor tracking and spring physics still run on the CPU.
 
 If a suitable OpenGL/transparent-window configuration is unavailable, the application automatically falls back to the original Tk canvas. The selected renderer and the OpenGL vendor/renderer string are written to:

@@ -384,7 +384,10 @@ class PygletCanvas:
             "y": float(self.height - float(y)),
             "font_name": family,
             "font_size": font_size,
-            "bold": bold,
+            # Pyglet 2.1 replaced the old ``bold`` constructor argument
+            # with ``weight``. The project pins Pyglet 2.1.19, so use the
+            # current API rather than passing Tk-style font attributes.
+            "weight": "bold" if bold else "normal",
             "color": fill,
             "anchor_x": anchor_x,
             "anchor_y": anchor_y,
