@@ -66,6 +66,28 @@ Invoke-RestMethod http://127.0.0.1:8765/renderer | Format-List
 
 The active backend and live performance counters are available at `http://127.0.0.1:8765/renderer`. The response includes the OpenGL vendor/renderer string, current FPS, frame interval, render time and number of retained drawing objects. The `info` field identifies the graphics driver (for example NVIDIA, AMD or Intel); it can also reveal a software renderer such as llvmpipe. The endpoint reports frame/render timing, not a GPU-utilization percentage.
 
+### Multi-monitor and mixed-DPI displays
+
+The Windows overlay enables Per-Monitor DPI Awareness V2 before creating its
+windows, asks Pyglet to use 1:1 physical-pixel sizing, and explicitly sizes the
+borderless overlay window to the complete Windows virtual desktop rectangle.
+This is important when a second monitor is positioned to the left of the main
+display or when the monitors use different Windows scaling percentages.
+
+To inspect the active geometry, run this in PowerShell while Rubber Ring is
+running:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8765/renderer | ConvertTo-Json -Depth 5
+```
+
+The response now includes `dpi_awareness` and `virtual_screen` (left, top,
+width, height and attached monitor count). The renderer `info` field also
+reports the actual OpenGL window bounds, logical size and framebuffer size.
+If the overlay still has a gap, include that output when reporting the issue.
+Restart Rubber Ring after changing monitor arrangement or Windows display
+scaling so it can recreate the virtual-screen surface with the new geometry.
+
 Example response:
 
 ```json

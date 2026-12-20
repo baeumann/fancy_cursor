@@ -2,9 +2,11 @@
 
 The adapter intentionally implements the small subset of tkinter.Canvas used by
 rubber_ring_web.pyw. Drawing objects are retained and updated in place, then
-rendered in batches through pyglet/OpenGL.  A transparent overlay window is
-created with pyglet's overlay window style; the main application can fall back
-to the original Tk canvas if this backend is unavailable.
+rendered in batches through pyglet/OpenGL. The Windows overlay is sized to the
+full physical virtual desktop and uses Pyglet's 1:1 DPI mode so cursor and window
+coordinates remain aligned across monitors with different scaling settings. A
+transparent overlay window is created with Pyglet's overlay style; the main
+application can fall back to the original Tk canvas if this backend is unavailable.
 
 This module imports pyglet lazily so the Tk fallback remains usable even when
 pyglet is not installed.
@@ -62,6 +64,10 @@ class PygletCanvas:
     ) -> None:
         try:
             import pyglet
+            # The overlay uses Windows virtual-screen and cursor coordinates in
+            # physical pixels. Force Pyglet's 1:1 mode so a high-DPI primary
+            # monitor cannot scale the window independently of those metrics.
+            pyglet.options["dpi_scaling"] = "real"
             from pyglet import gl, shapes
             from pyglet.graphics import Batch
             from pyglet.text import Label
@@ -119,6 +125,11 @@ class PygletCanvas:
             ) from exc
 
         try:
+            # Reapply both size and position after creation. On mixed-DPI
+            # multi-monitor desktops Pyglet/Windows can initially create a
+            # correctly positioned but incorrectly sized surface if the
+            # process DPI context was established too late by another module.
+            self.window.set_size(self.width, self.height)
             self.window.set_location(int(screen_left), int(screen_top))
             self.window.switch_to()
             gl.glEnable(gl.GL_BLEND)
@@ -133,8 +144,29 @@ class PygletCanvas:
             self._particle_batch = Batch()
             self.renderer_info = self._read_renderer_info()
             self.hwnd = self._find_window_handle(caption)
+            window_geometry = "window handle unavailable"
             if self.hwnd:
-                self._apply_windows_overlay_styles(self.hwnd, screen_left, screen_top)
+                window_geometry = self._apply_windows_overlay_styles(
+                    self.hwnd,
+                    screen_left,
+                    screen_top,
+                    self.width,
+                    self.height,
+                )
+            try:
+                logical_size = self.window.get_size()
+                framebuffer_size = self.window.get_framebuffer_size()
+                location = self.window.get_location()
+            except Exception:
+                logical_size = (self.width, self.height)
+                framebuffer_size = (self.width, self.height)
+                location = (screen_left, screen_top)
+            self.renderer_info = (
+                f"{self.renderer_info} | virtual window={location} "
+                f"{logical_size[0]}x{logical_size[1]} | "
+                f"framebuffer={framebuffer_size[0]}x{framebuffer_size[1]} | "
+                f"{window_geometry} | DPI mode=real"
+            )
 
             if on_close is not None:
                 self.window.push_handlers(on_close=self._handle_window_close)
@@ -178,10 +210,12 @@ class PygletCanvas:
         hwnd: int,
         screen_left: int,
         screen_top: int,
-    ) -> None:
-        """Keep the transparent overlay topmost, click-through and in the taskbar."""
+        screen_width: int,
+        screen_height: int,
+    ) -> str:
+        """Fit the click-through overlay to the full physical virtual desktop."""
         if not hasattr(ctypes, "windll"):
-            return
+            return "non-Windows window styles not applied"
         user32 = ctypes.windll.user32
         get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
         set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
@@ -207,8 +241,35 @@ class PygletCanvas:
         ]
         set_pos.restype = wintypes.BOOL
         hwnd_topmost = wintypes.HWND(-1)
-        flags = 0x0001 | 0x0010 | 0x0020  # NOSIZE | NOACTIVATE | FRAMECHANGED
-        set_pos(hwnd, hwnd_topmost, int(screen_left), int(screen_top), 0, 0, flags)
+        # Do not use SWP_NOSIZE here: explicitly size the top-level HWND to the
+        # complete virtual-screen rectangle. This avoids clipping at the edge
+        # of the primary monitor when a secondary display sits to its left.
+        flags = 0x0010 | 0x0020 | 0x0040  # NOACTIVATE | FRAMECHANGED | SHOWWINDOW
+        if not set_pos(
+            hwnd,
+            hwnd_topmost,
+            int(screen_left),
+            int(screen_top),
+            int(screen_width),
+            int(screen_height),
+            flags,
+        ):
+            error_code = ctypes.get_last_error() if hasattr(ctypes, "get_last_error") else 0
+            raise OSError(error_code, "SetWindowPos could not size the overlay to the virtual desktop")
+
+        rect = wintypes.RECT()
+        get_rect = user32.GetWindowRect
+        get_rect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        get_rect.restype = wintypes.BOOL
+        if get_rect(hwnd, ctypes.byref(rect)):
+            actual_width = int(rect.right - rect.left)
+            actual_height = int(rect.bottom - rect.top)
+            return (
+                f"HWND bounds=({rect.left},{rect.top}) "
+                f"{actual_width}x{actual_height}; expected="
+                f"({screen_left},{screen_top}) {screen_width}x{screen_height}"
+            )
+        return "HWND bounds could not be queried"
 
     def _handle_window_close(self) -> None:
         self._close_requested = True

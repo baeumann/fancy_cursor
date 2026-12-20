@@ -104,6 +104,12 @@ SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
+SM_CMONITORS = 80
+
+# Per-monitor DPI awareness keeps GetSystemMetrics, GetCursorPos and the
+# OpenGL overlay window in the same physical-pixel coordinate space. This is
+# especially important when monitors use different Windows scaling settings.
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
 
 # Window styles
 GWL_EXSTYLE = -20
@@ -1847,6 +1853,82 @@ class VisualizerCell:
 
 
 # ---------------------------------------------------------------------------
+# Windows DPI and virtual desktop helpers
+# ---------------------------------------------------------------------------
+
+def _enable_per_monitor_dpi_awareness(user32: Any | None = None) -> str:
+    """Enable physical-pixel coordinates before creating any desktop window.
+
+    This must run before Tk or Pyglet creates an HWND. If process awareness was
+    already fixed by a manifest or imported library, the UI thread is still
+    switched to Per-Monitor V2 where Windows allows it.
+    """
+    if not hasattr(ctypes, "windll"):
+        return "not applicable (non-Windows)"
+
+    user32 = user32 or ctypes.windll.user32
+    process_status = "process DPI context unchanged"
+    set_context = getattr(user32, "SetProcessDpiAwarenessContext", None)
+    if set_context is not None:
+        try:
+            set_context.argtypes = [ctypes.c_void_p]
+            set_context.restype = wintypes.BOOL
+            if set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
+                process_status = "process Per-Monitor DPI awareness V2"
+            else:
+                # FALSE usually means DPI awareness was already set. Windows
+                # does not permit changing the process default after UI setup.
+                process_status = "process DPI context already configured"
+        except (AttributeError, OSError, TypeError):
+            process_status = "process DPI API unavailable"
+    else:
+        # Windows 8.1 fallback: per-monitor aware (without V2 window behavior).
+        try:
+            shcore = ctypes.windll.shcore
+            set_awareness = shcore.SetProcessDpiAwareness
+            set_awareness.argtypes = [ctypes.c_int]
+            set_awareness.restype = ctypes.c_long
+            result = int(set_awareness(2))  # PROCESS_PER_MONITOR_DPI_AWARE
+            process_status = (
+                "process Per-Monitor DPI awareness"
+                if result == 0 else "process DPI context already configured"
+            )
+        except (AttributeError, OSError, TypeError):
+            try:
+                if user32.SetProcessDPIAware():
+                    process_status = "process System DPI awareness (legacy fallback)"
+            except (AttributeError, OSError):
+                process_status = "process DPI awareness unchanged"
+
+    # Thread awareness overrides the process default for coordinate-sensitive
+    # calls made by Tk/Pyglet on this UI thread. Keep this context for the app's
+    # lifetime so GetSystemMetrics and GetCursorPos use the same pixel space.
+    thread_status = "UI thread DPI context unchanged"
+    set_thread_context = getattr(user32, "SetThreadDpiAwarenessContext", None)
+    if set_thread_context is not None:
+        try:
+            set_thread_context.argtypes = [ctypes.c_void_p]
+            set_thread_context.restype = ctypes.c_void_p
+            previous_context = set_thread_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            if previous_context:
+                thread_status = "UI thread Per-Monitor DPI awareness V2"
+        except (AttributeError, OSError, TypeError):
+            thread_status = "UI thread DPI override unavailable"
+
+    return f"{process_status}; {thread_status}"
+
+
+def _get_virtual_screen_bounds(user32: Any) -> tuple[int, int, int, int, int]:
+    """Return the complete virtual desktop rectangle and attached monitor count."""
+    left = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+    top = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+    width = max(1, int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)))
+    height = max(1, int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)))
+    monitor_count = max(1, int(user32.GetSystemMetrics(SM_CMONITORS)))
+    return left, top, width, height, monitor_count
+
+
+# ---------------------------------------------------------------------------
 # Cursor-following overlay
 # ---------------------------------------------------------------------------
 
@@ -1856,13 +1938,29 @@ class RubberRingFollower:
             raise OSError("Rubber Ring Follower requires Windows.")
 
         self.user32 = ctypes.windll.user32
+        # Must happen before Tk/Pyglet creates a window or screen metrics are
+        # queried; otherwise mixed-DPI displays can use inconsistent units.
+        self.dpi_awareness = _enable_per_monitor_dpi_awareness(self.user32)
+        (
+            self.screen_left,
+            self.screen_top,
+            self.screen_width,
+            self.screen_height,
+            self.monitor_count,
+        ) = _get_virtual_screen_bounds(self.user32)
+        renderer_runtime.update(
+            dpi_awareness=self.dpi_awareness,
+            virtual_screen={
+                "left": self.screen_left,
+                "top": self.screen_top,
+                "width": self.screen_width,
+                "height": self.screen_height,
+                "monitor_count": self.monitor_count,
+            },
+        )
+
         self.root = tk.Tk()
         self.root.title("Rubber Ring Follower Controller")
-
-        self.screen_width = self.user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
-        self.screen_height = self.user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
-        self.screen_left = self.user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
-        self.screen_top = self.user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
 
         self.renderer_name = "tk"
         self.renderer_info = "Tk Canvas fallback"
@@ -1901,7 +1999,12 @@ class RubberRingFollower:
                 self.renderer_info = self.canvas.renderer_info
                 self.overlay_hwnd = self.canvas.hwnd
                 renderer_runtime.update(backend=self.renderer_name, info=self.renderer_info)
-                self._write_renderer_log(self.renderer_info)
+                self._write_renderer_log(
+                    f"DPI: {self.dpi_awareness}; virtual desktop="
+                    f"({self.screen_left},{self.screen_top}) "
+                    f"{self.screen_width}x{self.screen_height}; "
+                    f"monitors={self.monitor_count}; {self.renderer_info}"
+                )
             except Exception as error:
                 if self.canvas is not None:
                     try:
@@ -1911,7 +2014,10 @@ class RubberRingFollower:
                 self.canvas = None
                 self.root.deiconify()
                 self._write_renderer_log(
-                    f"OpenGL renderer unavailable; using Tk fallback. Reason: {error}"
+                    f"OpenGL renderer unavailable; using Tk fallback. Reason: {error}. "
+                    f"DPI={self.dpi_awareness}; virtual desktop="
+                    f"({self.screen_left},{self.screen_top}) "
+                    f"{self.screen_width}x{self.screen_height}; monitors={self.monitor_count}"
                 )
                 if requested_renderer in {"opengl", "gpu"}:
                     raise OSError(
