@@ -315,3 +315,12 @@ The API keeps at most seven active messages. The feed is empty by default and on
 ### Windows build warning
 
 Nuitka may print `Cannot find Windows Runtime DLLs to include, requiring them to be installed on target systems.` This is a warning, not a build failure. It means the build machine did not have redistributable runtime DLLs available for Nuitka to bundle; the target Windows PC may need the appropriate Microsoft runtime installed. A build only failed if Nuitka or the build script exits with a non-zero status. If the visualizer dependency check fails, use `py -m pip install --upgrade "soundcard==0.4.6" "numpy>=1.26,<2.5" "cffi>=1.16"` and rerun the build. The builder checks that `_cffi_backend` imports successfully before invoking Nuitka; it does not force Nuitka to include a module that the active Python environment cannot locate.
+
+## GPU particle dust
+
+When the OpenGL/Pyglet renderer is active, newly displayed ring or horizontal text,
+pixel maps, Twitch chat messages, reminder cards and audio visualizers emit a
+short burst of fine particles in the layer's accent color. Particles are drawn
+in the GPU batch, fade out quickly, and are capped to keep their cost bounded.
+The Tk fallback does not render this effect. You can check the active renderer
+and current particle count at `http://127.0.0.1:8765/renderer`.

@@ -16,7 +16,21 @@ from dataclasses import dataclass
 import ctypes
 from ctypes import wintypes
 import math
-from typing import Any, Callable
+import random
+import time
+from typing import Any, Callable, Iterable
+
+
+@dataclass(slots=True)
+class _DustParticle:
+    shape: Any
+    x: float
+    y: float
+    velocity_x: float
+    velocity_y: float
+    age: float
+    lifetime: float
+    initial_opacity: int
 
 
 @dataclass(slots=True)
@@ -70,6 +84,10 @@ class PygletCanvas:
         self._close_requested = False
         self._on_close_callback = on_close
         self._last_frame_error: str | None = None
+        self._particles: list[_DustParticle] = []
+        self._particle_rng = random.Random()
+        self._last_particle_update = time.perf_counter()
+        self._max_particles = 180
 
         # An alpha channel is required for a truly transparent desktop overlay.
         try:
@@ -112,6 +130,7 @@ class PygletCanvas:
             self._shape_batch = Batch()
             self._outline_batch = Batch()
             self._text_batch = Batch()
+            self._particle_batch = Batch()
             self.renderer_info = self._read_renderer_info()
             self.hwnd = self._find_window_handle(caption)
             if self.hwnd:
@@ -231,6 +250,117 @@ class PygletCanvas:
             styles = {str(item).lower() for item in font[2:]} if len(font) > 2 else set()
             return family, max(1.0, size), "bold" in styles
         return str(font or "Arial"), 12.0, False
+
+    @property
+    def has_active_particles(self) -> bool:
+        """Whether transient GPU dust still needs frames to finish fading."""
+        return bool(self._particles)
+
+    def spawn_dust(
+        self,
+        points: Iterable[tuple[float, float]],
+        color: Any = "#DCEBFF",
+        *,
+        count: int = 28,
+        spread: float = 5.0,
+        speed: tuple[float, float] = (16.0, 58.0),
+        lifetime: tuple[float, float] = (0.32, 0.72),
+    ) -> int:
+        """Emit a short, fine-particle burst around supplied canvas positions.
+
+        Particles are only available on the Pyglet/OpenGL canvas. The Tk canvas
+        deliberately has no equivalent, so the visual effect is GPU-only.
+        Coordinates use the same top-left origin as the Tk-compatible API.
+        """
+        if self._closed:
+            return 0
+        anchors = [(float(x), float(y)) for x, y in points]
+        if not anchors:
+            return 0
+        count = max(0, min(int(count), 72))
+        if count == 0:
+            return 0
+
+        rgb = self._rgba(color)[:3]
+        rng = self._particle_rng
+        created = 0
+        for _ in range(count):
+            anchor_x, anchor_y = rng.choice(anchors)
+            angle = rng.uniform(0.0, math.tau)
+            jitter = rng.uniform(0.5, max(0.5, float(spread)))
+            x = anchor_x + math.cos(angle) * jitter
+            y = anchor_y + math.sin(angle) * jitter
+            particle_angle = angle + rng.uniform(-0.65, 0.65)
+            velocity = rng.uniform(float(speed[0]), float(speed[1]))
+            lifetime_seconds = rng.uniform(float(lifetime[0]), float(lifetime[1]))
+            opacity = rng.randint(115, 205)
+            radius = rng.uniform(0.7, 1.65)
+
+            shape = self._shapes.Circle(
+                x,
+                self.height - y,
+                radius=radius,
+                color=rgb,
+                batch=self._particle_batch,
+            )
+            shape.opacity = opacity
+            self._particles.append(
+                _DustParticle(
+                    shape=shape,
+                    x=x,
+                    y=y,
+                    velocity_x=math.cos(particle_angle) * velocity,
+                    # A slight upward drift gives the particles a dusty, airy feel.
+                    velocity_y=math.sin(particle_angle) * velocity - rng.uniform(5.0, 18.0),
+                    age=0.0,
+                    lifetime=lifetime_seconds,
+                    initial_opacity=opacity,
+                )
+            )
+            created += 1
+
+        overflow = len(self._particles) - self._max_particles
+        if overflow > 0:
+            expired = self._particles[:overflow]
+            self._particles = self._particles[overflow:]
+            for particle in expired:
+                try:
+                    particle.shape.delete()
+                except Exception:
+                    pass
+        return created
+
+    def _advance_dust(self) -> None:
+        """Advance and fade GPU particles using elapsed time, not frame count."""
+        now = time.perf_counter()
+        dt = max(0.0, min(0.05, now - self._last_particle_update))
+        self._last_particle_update = now
+        if not self._particles or dt <= 0.0:
+            return
+
+        alive: list[_DustParticle] = []
+        for particle in self._particles:
+            particle.age += dt
+            progress = particle.age / max(0.001, particle.lifetime)
+            if progress >= 1.0:
+                try:
+                    particle.shape.delete()
+                except Exception:
+                    pass
+                continue
+
+            # Light drag and buoyancy keep the motion delicate rather than explosive.
+            drag = max(0.0, 1.0 - 1.25 * dt)
+            particle.velocity_x *= drag
+            particle.velocity_y = particle.velocity_y * drag - 5.5 * dt
+            particle.x += particle.velocity_x * dt
+            particle.y += particle.velocity_y * dt
+            particle.shape.x = particle.x
+            particle.shape.y = self.height - particle.y
+            fade = (1.0 - progress) ** 1.55
+            particle.shape.opacity = max(0, min(255, int(particle.initial_opacity * fade)))
+            alive.append(particle)
+        self._particles = alive
 
     def pack(self, *_args: Any, **_kwargs: Any) -> None:
         """Compatibility no-op: a Pyglet window is already a top-level surface."""
@@ -398,9 +528,11 @@ class PygletCanvas:
             gl.glClear(gl.GL_COLOR_BUFFER_BIT)
             gl.glEnable(gl.GL_BLEND)
             gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
+            self._advance_dust()
             self._shape_batch.draw()
             self._outline_batch.draw()
             self._text_batch.draw()
+            self._particle_batch.draw()
             self.window.flip()
             self._last_frame_error = None
         except Exception as exc:
@@ -416,3 +548,9 @@ class PygletCanvas:
         except Exception:
             pass
         self.items.clear()
+        for particle in self._particles:
+            try:
+                particle.shape.delete()
+            except Exception:
+                pass
+        self._particles.clear()

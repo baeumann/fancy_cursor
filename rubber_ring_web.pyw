@@ -1939,6 +1939,14 @@ class RubberRingFollower:
         self.chat_bubbles: list[ChatBubble] = []
         self.chat_message_ids: tuple[str, ...] = ()
         self.animation_phase = 0.0
+        # Remember the last visible text/layer so particle dust is emitted only
+        # when content appears or changes, not on color-only redraws.
+        self._last_ring_dust_text: str | None = None
+        self._last_ring_dust_visible = False
+        self._last_horizontal_dust_text: str | None = None
+        self._last_horizontal_dust_visible = False
+        self._last_pixel_dust_signature: tuple[object, ...] | None = None
+        self._last_pixel_dust_visible = False
         self.http_server: RingHTTPServer | None = None
         self.server_thread: threading.Thread | None = None
         self.browser_open_timer: threading.Timer | None = None
@@ -2157,6 +2165,7 @@ class RubberRingFollower:
                 frame_ms=round(frame_ms, 2),
                 render_ms=round(self._metrics_last_render_ms, 2),
                 objects=item_count,
+                particles=len(getattr(self.canvas, "_particles", ())),
             )
             self._metrics_frame_count = 0
             self._metrics_window_started = now
@@ -2286,6 +2295,30 @@ class RubberRingFollower:
             float(self.cursor_point.y - self.screen_top),
         )
 
+    def _spawn_gpu_dust(
+        self,
+        points: list[tuple[float, float]],
+        color: str,
+        *,
+        count: int = 28,
+        spread: float = 5.0,
+    ) -> None:
+        """Emit transient dust only when the OpenGL renderer is active.
+
+        The Tk fallback intentionally stays visually unchanged and has no
+        particle implementation. Cosmetic failures never interrupt API or
+        overlay updates.
+        """
+        if self.renderer_name != "opengl" or not points:
+            return
+        spawn = getattr(self.canvas, "spawn_dust", None)
+        if not callable(spawn):
+            return
+        try:
+            spawn(points, color, count=count, spread=spread)
+        except Exception as error:
+            self._write_renderer_log(f"GPU dust effect skipped: {error}")
+
     def _rebuild_ring(self) -> None:
         # Remove every item belonging to the previous ring and flush that
         # deletion before creating new glyphs. This is especially important
@@ -2296,6 +2329,8 @@ class RubberRingFollower:
         self.nodes.clear()
         self._flush_overlay_paint()
         if not self.current_text:
+            self._last_ring_dust_visible = False
+            self._last_ring_dust_text = self.current_text
             return
 
         center_x, center_y = self._get_cursor_position()
@@ -2365,6 +2400,21 @@ class RubberRingFollower:
             )
         self._flush_overlay_paint()
 
+        current_visible = bool(self.visible and self.current_text)
+        if current_visible and (
+            self.current_text != self._last_ring_dust_text
+            or not self._last_ring_dust_visible
+        ):
+            dust_points = [(x, y) for x, y, _angle, _stiffness in positions]
+            self._spawn_gpu_dust(
+                dust_points,
+                self.current_color,
+                count=min(54, max(14, len(dust_points) * 2)),
+                spread=4.5,
+            )
+        self._last_ring_dust_text = self.current_text
+        self._last_ring_dust_visible = current_visible
+
     def _rebuild_horizontal_text(self) -> None:
         for node in self.horizontal_nodes:
             for canvas_id in node.canvas_ids:
@@ -2374,6 +2424,7 @@ class RubberRingFollower:
 
         text = str(self.horizontal_config.get("text", ""))
         if not text or not self.horizontal_config.get("visible", False):
+            self._last_horizontal_dust_visible = False
             return
 
         spacing = 12.5
@@ -2402,6 +2453,23 @@ class RubberRingFollower:
             )
         self._flush_overlay_paint()
 
+        if text != self._last_horizontal_dust_text or not self._last_horizontal_dust_visible:
+            mouse_x, mouse_y = self._get_cursor_position()
+            offset_x = float(self.horizontal_config.get("offset_x", 0))
+            offset_y = float(self.horizontal_config.get("offset_y", 70))
+            dust_points = [
+                (mouse_x + offset_x + start_x + index * spacing, mouse_y + offset_y)
+                for index in range(len(text))
+            ]
+            self._spawn_gpu_dust(
+                dust_points,
+                str(self.horizontal_config.get("color", "#FFFFFF")),
+                count=min(42, max(12, len(dust_points))),
+                spread=3.5,
+            )
+        self._last_horizontal_dust_text = text
+        self._last_horizontal_dust_visible = True
+
     def _rebuild_pixel_map(self) -> None:
         for node in self.pixel_nodes:
             self.canvas.delete(node.canvas_id)
@@ -2409,6 +2477,7 @@ class RubberRingFollower:
         self._flush_overlay_paint()
 
         if not self.pixel_map_config.get("visible", False):
+            self._last_pixel_dust_visible = False
             return
 
         rows = self.pixel_map_config.get("rows", [])
@@ -2439,6 +2508,32 @@ class RubberRingFollower:
                     )
                 )
         self._flush_overlay_paint()
+
+        signature = (
+            tuple(str(row) for row in rows) if isinstance(rows, list) else (),
+            tuple(sorted((str(key), str(value)) for key, value in palette.items())) if isinstance(palette, dict) else (),
+            pixel_size,
+        )
+        if signature != self._last_pixel_dust_signature or not self._last_pixel_dust_visible:
+            mouse_x, mouse_y = self._get_cursor_position()
+            offset_x = float(self.pixel_map_config.get("offset_x", 76))
+            offset_y = float(self.pixel_map_config.get("offset_y", -18))
+            dust_points = [
+                (
+                    mouse_x + offset_x + node.column * pixel_size + pixel_size / 2.0,
+                    mouse_y + offset_y + node.row * pixel_size + pixel_size / 2.0,
+                )
+                for node in self.pixel_nodes
+            ]
+            if dust_points:
+                self._spawn_gpu_dust(
+                    dust_points,
+                    str(next(iter(palette.values()), "#DCEBFF")),
+                    count=min(48, max(14, len(dust_points))),
+                    spread=4.0,
+                )
+        self._last_pixel_dust_signature = signature
+        self._last_pixel_dust_visible = True
 
     def _step_horizontal_text(self, mouse_x: float, mouse_y: float) -> float:
         if not self.horizontal_nodes or not self.horizontal_config.get("visible", False):
@@ -2499,6 +2594,7 @@ class RubberRingFollower:
                 self.canvas.delete(canvas_id)
         self.chat_bubbles.clear()
 
+        previous_message_ids = set(self.chat_message_ids)
         messages = _get_active_chat_messages()
         self.chat_message_ids = tuple(str(item.get("id", "")) for item in messages)
         width = CHAT_BUBBLE_WIDTH
@@ -2540,6 +2636,31 @@ class RubberRingFollower:
                     height=height,
                 )
             )
+
+        new_indices = [
+            index for index, item in enumerate(messages)
+            if str(item.get("id", "")) not in previous_message_ids
+        ]
+        if new_indices and self.chat_bubbles:
+            mouse_x, mouse_y = self._get_cursor_position()
+            total_height = sum(bubble.height for bubble in self.chat_bubbles)
+            total_height += CHAT_BUBBLE_GAP * max(0, len(self.chat_bubbles) - 1)
+            gap = 24.0
+            left_limit, right_limit = 10, self.screen_width - 10
+            target_x = mouse_x - CHAT_BUBBLE_WIDTH - gap
+            if target_x < left_limit:
+                target_x = min(mouse_x + gap, right_limit - CHAT_BUBBLE_WIDTH)
+            target_x = max(left_limit, min(target_x, right_limit - CHAT_BUBBLE_WIDTH))
+            target_y = mouse_y - total_height / 2.0
+            target_y = max(10.0, min(target_y, self.screen_height - 10.0 - total_height))
+            y = target_y
+            dust_points: list[tuple[float, float]] = []
+            for index, bubble in enumerate(self.chat_bubbles):
+                if index in new_indices:
+                    dust_points.append((target_x + bubble.width / 2.0, y + bubble.height / 2.0))
+                y += bubble.height + CHAT_BUBBLE_GAP
+            newest_color = str(messages[new_indices[-1]].get("color", "#55B9FF"))
+            self._spawn_gpu_dust(dust_points, newest_color, count=min(42, 16 + 8 * len(new_indices)), spread=7.0)
 
     def _step_chat_bubbles(self, mouse_x: float, mouse_y: float) -> float:
         """Keep the seven-message stack just left of the cursor, flipping at screen edges."""
@@ -2608,6 +2729,7 @@ class RubberRingFollower:
         self._flush_overlay_paint()
 
     def _apply_visualizer_frame(self, config: dict[str, object]) -> None:
+        was_visible = self.visualizer_visible
         self.visualizer_config = copy.deepcopy(config)
         levels = config.get("levels", [])
         self.visualizer_levels = [float(value) for value in levels] if isinstance(levels, list) else []
@@ -2642,6 +2764,21 @@ class RubberRingFollower:
                 row_ratio = cell.row / max(1, rows - 1)
                 color = peak_color if row_ratio < 0.25 else accent_color if row_ratio < 0.58 else base_color
                 self.canvas.itemconfigure(cell.canvas_id, fill=color)
+
+        if self.visualizer_visible and not was_visible:
+            mouse_x, mouse_y = self._get_cursor_position()
+            pitch = pixel_size + 1
+            total_width = columns * pitch
+            total_height = rows * pitch
+            start_x = mouse_x + float(config.get("offset_x", 150)) - total_width / 2.0
+            start_y = mouse_y + float(config.get("offset_y", 90)) - total_height
+            dust_points = []
+            for column, level in enumerate(self.visualizer_levels):
+                active_height = max(1, min(rows, int(math.ceil(max(0.0, level) * rows))))
+                row = rows - active_height
+                dust_points.append((start_x + column * pitch + pixel_size / 2.0,
+                                    start_y + row * pitch + pixel_size / 2.0))
+            self._spawn_gpu_dust(dust_points, accent_color, count=min(42, max(16, columns)), spread=5.0)
 
     def _process_visualizer_queue(self) -> bool:
         """Apply only the newest pending audio frame on the Tk thread."""
@@ -2741,6 +2878,11 @@ class RubberRingFollower:
                 fill="#FFFFFF", font=("Segoe UI", 17, "bold"),
             ),
         ]
+        self._spawn_gpu_dust(
+            [(left + 10, top + 12), (right - 10, top + 12),
+             (left + 10, bottom - 12), (right - 10, bottom - 12)],
+            "#00FFAA", count=28, spread=8.0,
+        )
         sound_name = str(alert.get("sound", "soothing")).strip().lower()
         if sound_name not in SOUND_PRESETS:
             sound_name = "soothing"
@@ -2879,6 +3021,16 @@ class RubberRingFollower:
             for node in self.nodes:
                 for canvas_id in node.canvas_ids:
                     self.canvas.itemconfigure(canvas_id, state=state)
+            if self.visible:
+                self._spawn_gpu_dust(
+                    [(node.x, node.y) for node in self.nodes],
+                    self.current_color,
+                    count=min(48, max(14, len(self.nodes) * 2)),
+                    spread=4.5,
+                )
+                self._last_ring_dust_visible = True
+            else:
+                self._last_ring_dust_visible = False
         return color_changed or visibility_changed or had_update
 
     def animate(self) -> None:
@@ -2895,7 +3047,11 @@ class RubberRingFollower:
         pixel_map_active = bool(self.pixel_map_config.get("visible", False)) and bool(self.pixel_nodes)
         visualizer_active = self.visualizer_visible and bool(self.visualizer_nodes)
         chat_active = bool(self.chat_bubbles)
-        if not (ring_active or horizontal_active or pixel_map_active or visualizer_active or chat_active):
+        particle_active = bool(
+            self.renderer_name == "opengl"
+            and getattr(self.canvas, "has_active_particles", False)
+        )
+        if not (ring_active or horizontal_active or pixel_map_active or visualizer_active or chat_active or particle_active):
             self._render_overlay_frame()
             self.root.after(100, self.animate)
             return
@@ -2943,6 +3099,8 @@ class RubberRingFollower:
         # active layers rather than terminating the application's animation.
         self._render_overlay_frame()
         delay_ms = 24 if total_energy < 0.05 and not updated else 16
+        if particle_active:
+            delay_ms = min(delay_ms, 16)
         self.root.after(delay_ms, self.animate)
 
     def close(self) -> None:
