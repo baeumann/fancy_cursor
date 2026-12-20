@@ -352,3 +352,7 @@ short burst of fine particles in the layer's accent color. Particles are drawn
 in the GPU batch, fade out quickly, and are capped to keep their cost bounded.
 The Tk fallback does not render this effect. You can check the active renderer
 and current particle count at `http://127.0.0.1:8765/renderer`.
+
+### Linux CI build prerequisites
+
+The GitHub Actions Linux jobs disable an optional `packages.microsoft.com` apt source if it is present on the runner before installing build packages. Rubber Ring does not use packages from that repository; disabling it avoids unrelated HTTP 403/signature errors from blocking Ubuntu package installation. Ubuntu's own repositories remain enabled.
