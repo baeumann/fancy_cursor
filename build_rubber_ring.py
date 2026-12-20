@@ -41,6 +41,7 @@ TWITCH_FILE_DESCRIPTION = "Twitch EventSub connector for Rubber Ring Follower"
 TWITCH_API_VERSION = "4.6.1"
 SOUNDCARD_VERSION = "0.4.6"
 NUMPY_REQUIREMENT = "numpy>=1.26,<2.5"
+CFFI_REQUIREMENT = "cffi>=1.16"
 NUITKA_VERSION = "4.4.4"
 DEFAULT_VERSION = "1.0.0.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -276,17 +277,19 @@ def build_twitch_addon(*, host: str, version: str, skip_install: bool) -> int:
 
 
 def ensure_audio_dependencies(*, skip_install: bool) -> None:
-    """Install SoundCard and a NumPy version compatible with this Python.
+    """Install and verify SoundCard, NumPy and CFFI before compiling.
 
-    NumPy 2.5.x currently requires Python 3.12 or newer. The bounded
-    requirement lets pip select the newest compatible NumPy for the local
-    interpreter instead of failing on older Python versions.
+    SoundCard uses CFFI for its native audio backends. Verify that both the
+    Python package and its compiled _cffi_backend extension can be imported.
+    This gives a clear dependency error before Nuitka starts compiling.
     """
     check_code = (
         "from importlib.metadata import version; "
+        "import cffi, _cffi_backend; "
         "parts=tuple(int(part) for part in version('numpy').split('.')[:2]); "
-        f"assert version('SoundCard') == '{SOUNDCARD_VERSION}' and "
-        "(1, 26) <= parts < (2, 5)"
+        f"assert version('SoundCard') == '{SOUNDCARD_VERSION}' and " 
+        "(1, 26) <= parts < (2, 5) and "
+        f"version('cffi') >= '{CFFI_REQUIREMENT.split('>=', 1)[1]}'"
     )
     check = subprocess.run(
         [sys.executable, "-c", check_code],
@@ -300,7 +303,8 @@ def ensure_audio_dependencies(*, skip_install: bool) -> None:
 
     install_hint = (
         f'"{sys.executable}" -m pip install '
-        f'"soundcard=={SOUNDCARD_VERSION}" "{NUMPY_REQUIREMENT}"'
+        f'"soundcard=={SOUNDCARD_VERSION}" "{NUMPY_REQUIREMENT}" '
+        f'"{CFFI_REQUIREMENT}"'
     )
     if skip_install:
         raise SystemExit(
@@ -317,10 +321,11 @@ def ensure_audio_dependencies(*, skip_install: bool) -> None:
             "--upgrade",
             f"soundcard=={SOUNDCARD_VERSION}",
             NUMPY_REQUIREMENT,
+            CFFI_REQUIREMENT,
         ],
         description=(
-            f"Installing SoundCard {SOUNDCARD_VERSION} and a Python-compatible "
-            f"NumPy version ({NUMPY_REQUIREMENT})"
+            f"Installing SoundCard {SOUNDCARD_VERSION}, compatible NumPy "
+            f"({NUMPY_REQUIREMENT}) and CFFI ({CFFI_REQUIREMENT})"
         ),
     )
 
@@ -331,8 +336,9 @@ def ensure_audio_dependencies(*, skip_install: bool) -> None:
     )
     if verify.returncode != 0:
         raise RuntimeError(
-            "Audio dependencies were installed, but their versions are still "
-            "incompatible. Try: " + install_hint
+            "Audio dependencies were installed, but CFFI or its native backend "
+            "could not be imported. Run this command and check for errors: "
+            + install_hint
         )
 
 
@@ -365,7 +371,12 @@ def make_audio_visualizer_command(*, host: str, version: str) -> list[str]:
             "--windows-console-mode=force",
             "--product-version=" + version,
             "--file-version=" + version,
+            "--include-module=soundcard.mediafoundation",
         ])
+    elif host == "linux":
+        command.append("--include-module=soundcard.pulseaudio")
+    elif host == "macos":
+        command.append("--include-module=soundcard.coreaudio")
     command.append(str(AUDIO_VISUALIZER_SOURCE_FILE))
     return command
 

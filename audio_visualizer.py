@@ -9,11 +9,15 @@ local Rubber Ring API. Press Ctrl+C to stop the visualizer cleanly.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import math
+import os
+from pathlib import Path
 import platform
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 from typing import Any
@@ -221,17 +225,105 @@ def post_json(api_url: str, route: str, payload: dict[str, object], timeout: flo
         ) from exc
 
 
-def check_api(api_url: str) -> None:
-    request = urllib.request.Request(api_url.rstrip("/") + "/health", method="GET")
+def check_api(api_url: str, *, wait_seconds: float = 10.0) -> None:
+    """Wait briefly for Rubber Ring to start, then verify its local API."""
+    url = api_url.rstrip("/") + "/health"
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    last_error: Exception | None = None
+
+    while True:
+        request = urllib.request.Request(url, method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=2.0) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            if response.status == 200 and result.get("status") == "ok":
+                return
+            last_error = VisualizerError("The /health endpoint did not return status=ok.")
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            last_error = exc
+
+        if time.monotonic() >= deadline:
+            raise VisualizerError(
+                f"Rubber Ring API is not responding at {url}. Start Rubber Ring Follower "
+                "first, then launch the audio visualizer. The visualizer waited "
+                f"{max(0.0, wait_seconds):.0f} seconds."
+            ) from last_error
+        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+
+
+def diagnostic_log_path() -> Path:
+    """Return a per-user log path without writing beside the executable."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    return base / "RubberRingFollower" / "logs" / "audio_visualizer.log"
+
+
+def write_error_log(message: str, details: str = "") -> Path | None:
+    """Persist startup/runtime failures so one-file builds are diagnosable."""
+    path = diagnostic_log_path()
     try:
-        with urllib.request.urlopen(request, timeout=2.0) as response:
-            result = json.loads(response.read().decode("utf-8"))
-        if response.status != 200 or result.get("status") != "ok":
-            raise VisualizerError("Rubber Ring API did not report a healthy status.")
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        raise VisualizerError(
-            f"Rubber Ring is not running at {api_url}. Start it before the visualizer."
-        ) from exc
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write("\n" + "=" * 72 + "\n")
+            handle.write(datetime.now().astimezone().isoformat(timespec="seconds") + "\n")
+            handle.write(message.rstrip() + "\n")
+            if details:
+                handle.write(details.rstrip() + "\n")
+        return path
+    except OSError:
+        return None
+
+
+def pause_after_error(args: argparse.Namespace) -> None:
+    """Keep a double-clicked console visible after a failure."""
+    if getattr(args, "no_pause_on_error", False):
+        return
+    try:
+        if sys.stdin is not None and sys.stdin.isatty():
+            input("\nPress Enter to close this window...")
+        elif os.name == "nt" and sys.stdout is not None and sys.stdout.isatty():
+            import msvcrt
+            print("\nPress any key to close this window...", flush=True)
+            msvcrt.getch()
+    except (EOFError, OSError):
+        pass
+
+
+def run_diagnostics(api_url: str) -> int:
+    """Print actionable runtime details without starting continuous capture."""
+    print("Rubber Ring Audio Visualizer - diagnostics")
+    print(f"Platform: {platform.platform()}")
+    print(f"Python:   {sys.version.split()[0]}")
+    print(f"Executable: {sys.executable}")
+    try:
+        from importlib.metadata import version
+        print(f"NumPy:    {version('numpy')}")
+        print(f"SoundCard: {version('SoundCard')}")
+        sc, _ = load_audio_libraries()
+    except Exception as exc:
+        print(f"Audio library import: FAILED ({exc})")
+        return 1
+
+    try:
+        devices = sc.all_microphones(include_loopback=True)
+        print(f"Audio devices: {len(devices)} found")
+        for device in devices:
+            kind = "loopback" if bool(getattr(device, "isloopback", False)) else "input"
+            print(f"  [{kind:8}] {device.name}")
+    except Exception as exc:
+        print(f"Audio device enumeration: FAILED ({exc})")
+        return 1
+
+    try:
+        check_api(api_url, wait_seconds=2.0)
+        print(f"Rubber Ring API: OK ({api_url})")
+    except VisualizerError as exc:
+        print(f"Rubber Ring API: FAILED ({exc})")
+        return 1
+    print("Diagnostics completed successfully.")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -242,6 +334,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Capture all system playback or a microphone/input device (default: system).")
     parser.add_argument("--device", help="Audio device name or distinctive substring.")
     parser.add_argument("--list-devices", action="store_true", help="List available audio devices and exit.")
+    parser.add_argument("--diagnose", action="store_true", help="Check audio imports, devices and the Rubber Ring API, then exit.")
+    parser.add_argument("--no-pause-on-error", action="store_true", help="Do not wait for a key after an error.")
     parser.add_argument("--api-url", default=DEFAULT_API, help=f"Rubber Ring API URL (default: {DEFAULT_API}).")
     parser.add_argument("--columns", type=int, default=24, help="Spectrum columns (12–32, default: 24).")
     parser.add_argument("--rows", type=int, default=12, help="Bar height in cells (4–16, default: 12).")
@@ -353,15 +447,32 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.list_devices:
             return list_devices()
+        if args.diagnose:
+            return run_diagnostics(args.api_url)
         if args.demo:
             check_api(args.api_url)
             return run_demo(args)
         return run_capture(args)
+    except KeyboardInterrupt:
+        print("\nAudio visualizer cancelled.", file=sys.stderr)
+        return 130
     except VisualizerError as error:
-        print(f"ERROR: {error}", file=sys.stderr)
+        message = f"ERROR: {error}"
+        print(message, file=sys.stderr, flush=True)
+        log_path = write_error_log(message, traceback.format_exc())
+        if log_path:
+            print(f"Diagnostic log: {log_path}", file=sys.stderr, flush=True)
+        pause_after_error(args)
         return 2
     except Exception as error:
-        print(f"Audio visualizer stopped: {error}", file=sys.stderr)
+        details = traceback.format_exc()
+        message = f"Audio visualizer stopped: {type(error).__name__}: {error}"
+        print(message, file=sys.stderr, flush=True)
+        print(details, file=sys.stderr, flush=True)
+        log_path = write_error_log(message, details)
+        if log_path:
+            print(f"Diagnostic log: {log_path}", file=sys.stderr, flush=True)
+        pause_after_error(args)
         return 1
 
 

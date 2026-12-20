@@ -64,6 +64,9 @@ RubberRingAudioVisualizer.exe --source microphone
 # Choose a particular input/loopback device
 RubberRingAudioVisualizer.exe --source system --device "Speakers (Realtek)"
 
+# Check packaged audio libraries, detected devices and the Rubber Ring API
+RubberRingAudioVisualizer.exe --diagnose
+
 # Test the overlay without capturing audio
 RubberRingAudioVisualizer.exe --demo
 
@@ -71,7 +74,7 @@ RubberRingAudioVisualizer.exe --demo
 RubberRingAudioVisualizer.exe --sensitivity 4.5 --fps 24
 ```
 
-Press **Ctrl + C** to stop. The visualizer sends a stop request when it exits and the overlay also hides stale visualizer frames automatically if the companion closes unexpectedly.
+Press **Ctrl + C** to stop. The visualizer sends a stop request when it exits and the overlay also hides stale visualizer frames automatically if the companion closes unexpectedly. If startup fails when launched by double-click, the console now stays open so you can read the message. Errors are also appended to `%LOCALAPPDATA%\RubberRingFollower\logs\audio_visualizer.log` on Windows. Run `RubberRingAudioVisualizer.exe --diagnose` to check the packaged libraries, audio devices and API connection. Use `--no-pause-on-error` when launching it from scripts.
 
 ### Audio capture by platform
 
@@ -99,7 +102,7 @@ py twitch_auth.py
 Install and run the audio visualizer:
 
 ```powershell
-py -m pip install "soundcard==0.4.6" "numpy>=1.26,<2.5"
+py -m pip install "soundcard==0.4.6" "numpy>=1.26,<2.5" "cffi>=1.16"
 py audio_visualizer.py
 ```
 
@@ -113,7 +116,7 @@ Run one command from the repository folder to build all three executables for th
 py build_rubber_ring.py
 ```
 
-The builder installs the required build dependencies and a NumPy version compatible with your Python interpreter when needed, then runs the targets in order: main application, Twitch add-on, then audio visualizer. For the visualizer it uses `numpy>=1.26,<2.5` rather than forcing one NumPy release: pip selects the newest release in that range that supports the Python version being used. The upper bound avoids NumPy 2.5.x, which requires Python 3.12 or newer. The three outputs are kept in separate folders under `dist/` so one build does not overwrite another:
+The builder installs SoundCard, CFFI (including its native `_cffi_backend` extension) and a NumPy version compatible with your Python interpreter when needed, then runs the targets in order: main application, Twitch add-on, then audio visualizer. For the visualizer it uses `numpy>=1.26,<2.5` rather than forcing one NumPy release: pip selects the newest release in that range that supports the Python version being used. The upper bound avoids NumPy 2.5.x, which requires Python 3.12 or newer. The three outputs are kept in separate folders under `dist/` so one build does not overwrite another:
 
 On Windows, the output is arranged like this (the executable names use `.bin` on Linux and macOS; the main macOS app is packaged as `.app`):
 
@@ -206,4 +209,4 @@ The overlay API is for local integrations. Companion programs should use `127.0.
 
 ### Windows build warning
 
-Nuitka may print `Cannot find Windows Runtime DLLs to include, requiring them to be installed on target systems.` This is a warning, not a build failure. It means the build machine did not have redistributable runtime DLLs available for Nuitka to bundle; the target Windows PC may need the appropriate Microsoft runtime installed. A build only failed if Nuitka or the build script exits with a non-zero status. If the visualizer dependency install fails, use `py -m pip install "soundcard==0.4.6" "numpy>=1.26,<2.5"` and rerun the build.
+Nuitka may print `Cannot find Windows Runtime DLLs to include, requiring them to be installed on target systems.` This is a warning, not a build failure. It means the build machine did not have redistributable runtime DLLs available for Nuitka to bundle; the target Windows PC may need the appropriate Microsoft runtime installed. A build only failed if Nuitka or the build script exits with a non-zero status. If the visualizer dependency check fails, use `py -m pip install --upgrade "soundcard==0.4.6" "numpy>=1.26,<2.5" "cffi>=1.16"` and rerun the build. The builder checks that `_cffi_backend` imports successfully before invoking Nuitka; it does not force Nuitka to include a module that the active Python environment cannot locate.
