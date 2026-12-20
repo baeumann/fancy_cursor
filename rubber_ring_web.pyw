@@ -31,7 +31,14 @@ from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 import webbrowser
 
-from gpu_renderer import PygletCanvas
+# The GPU module is optional at startup. If Nuitka packaging, a graphics
+# driver, or an OpenGL import fails, keep the Tk fallback available.
+try:
+    from gpu_renderer import PygletCanvas
+    GPU_RENDERER_IMPORT_ERROR: Exception | None = None
+except Exception as gpu_import_error:  # pragma: no cover - target-dependent
+    PygletCanvas = None  # type: ignore[assignment,misc]
+    GPU_RENDERER_IMPORT_ERROR = gpu_import_error
 
 try:
     import winsound
@@ -1874,6 +1881,11 @@ class RubberRingFollower:
 
         if requested_renderer != "tk":
             try:
+                if PygletCanvas is None:
+                    raise RuntimeError(
+                        "The GPU renderer module could not be imported: "
+                        f"{GPU_RENDERER_IMPORT_ERROR!r}"
+                    )
                 # The hidden Tk root still owns the HTTP/reminder event loop.
                 # The visible, click-through desktop surface is a separate
                 # transparent OpenGL window rendered in GPU batches.
@@ -1954,6 +1966,7 @@ class RubberRingFollower:
         self.sound_player = SoundPlayer()
         self.sound_player.start()
         self.is_closing = False
+        self._animation_failure_count = 0
         self.active_overlay_generation = 0
         self.toast_items: list[int] = []
         self.toast_after_id: str | None = None
@@ -3034,6 +3047,62 @@ class RubberRingFollower:
         return color_changed or visibility_changed or had_update
 
     def animate(self) -> None:
+        """Run one animation frame without allowing callback errors to vanish.
+
+        Tk normally reports exceptions raised by ``after`` callbacks only to
+        stderr. In a GUI/one-file executable that output is invisible, and the
+        next frame is never scheduled. This wrapper logs the traceback and
+        attempts one renderer recovery before presenting a visible error.
+        """
+        if self.is_closing:
+            return
+        try:
+            self._animate_frame()
+            self._animation_failure_count = 0
+        except Exception as error:
+            self._animation_failure_count += 1
+            self._write_renderer_log(
+                f"Animation frame failed ({self._animation_failure_count}): "
+                f"{type(error).__name__}: {error}"
+            )
+            if self.renderer_name == "opengl":
+                try:
+                    self._switch_to_tk_renderer(error)
+                    self.root.after(16, self.animate)
+                    return
+                except Exception as fallback_error:
+                    self._write_renderer_log(
+                        "Tk fallback also failed: "
+                        f"{type(fallback_error).__name__}: {fallback_error}"
+                    )
+                    self._show_runtime_error(
+                        "The GPU renderer failed and the Tk fallback could not "
+                        "start. See the renderer log for details.",
+                        fallback_error,
+                    )
+                    self.close()
+                    return
+
+            self._show_runtime_error(
+                "Rubber Ring encountered an error while drawing the overlay. "
+                "The application will close safely. See renderer.log for details.",
+                error,
+            )
+            self.close()
+
+    def _show_runtime_error(self, message: str, error: Exception) -> None:
+        """Show a visible error dialog even when the main Tk root is hidden."""
+        details = f"{message}\n\n{type(error).__name__}: {error}"
+        try:
+            self.root.deiconify()
+        except Exception:
+            pass
+        try:
+            messagebox.showerror("Rubber Ring Follower", details, parent=self.root)
+        except Exception:
+            self._write_renderer_log(f"Could not display runtime error dialog: {details}")
+
+    def _animate_frame(self) -> None:
         if self.is_closing:
             return
 
@@ -3155,15 +3224,55 @@ class RubberRingFollower:
 # Entry point
 # ---------------------------------------------------------------------------
 
+def _write_fatal_startup_log(error: BaseException) -> Path | None:
+    """Write startup failures to a stable per-user log location."""
+    import traceback
+
+    base = Path(os.environ.get("APPDATA") or Path.home()) / "RubberRingFollower" / "logs"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        target = base / "startup.log"
+        with target.open("a", encoding="utf-8") as stream:
+            stream.write("\n" + "=" * 72 + "\n")
+            stream.write(f"{datetime.now().isoformat(timespec='seconds')} startup failure\n")
+            stream.write("".join(traceback.format_exception(type(error), error, error.__traceback__)))
+        return target
+    except Exception:
+        return None
+
+
+def _show_fatal_startup_error(error: BaseException, log_path: Path | None) -> None:
+    """Display fatal startup errors for both .pyw and GUI-subsystem executables."""
+    detail = f"{type(error).__name__}: {error}"
+    log_line = f"\n\nFull details: {log_path}" if log_path else ""
+    text = (
+        "Rubber Ring Follower could not start.\n\n"
+        f"{detail}{log_line}\n\n"
+        "To try the safe renderer, set RUBBER_RING_RENDERER=tk and start again."
+    )
+    try:
+        if hasattr(ctypes, "windll"):
+            ctypes.windll.user32.MessageBoxW(
+                None, text, "Rubber Ring Follower – Startup Error", 0x10 | 0x1000
+            )
+            return
+    except Exception:
+        pass
+    try:
+        error_root = tk.Tk()
+        error_root.withdraw()
+        messagebox.showerror("Rubber Ring Follower – Startup Error", text, parent=error_root)
+        error_root.destroy()
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     try:
         RubberRingFollower()
-    except OSError as error:
-        # A .pyw file has no console, so show startup errors in a dialog.
-        try:
-            error_root = tk.Tk()
-            error_root.withdraw()
-            messagebox.showerror("Rubber Ring Follower", str(error), parent=error_root)
-            error_root.destroy()
-        except tk.TclError:
-            pass
+    except Exception as error:
+        # Catch non-OSError failures too. A .pyw / GUI executable has no
+        # visible console, so otherwise import and startup errors look like an
+        # immediate, unexplained process exit.
+        log_path = _write_fatal_startup_log(error)
+        _show_fatal_startup_error(error, log_path)

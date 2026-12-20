@@ -32,6 +32,10 @@ If a suitable OpenGL/transparent-window configuration is unavailable, the applic
 
 `%APPDATA%\RubberRingFollower\logs\renderer.log`
 
+Fatal startup errors, including full Python tracebacks, are written to:
+
+`%APPDATA%\RubberRingFollower\logs\startup.log`
+
 You can select a renderer explicitly before starting the application:
 
 ```powershell
@@ -42,9 +46,12 @@ py rubber_ring_web.pyw
 $env:RUBBER_RING_RENDERER = "opengl"
 py rubber_ring_web.pyw
 
-# Force the original Tk renderer
+# Force the original Tk renderer (use this to check whether the GPU path is involved)
 $env:RUBBER_RING_RENDERER = "tk"
 py rubber_ring_web.pyw
+
+# Or pass the safe renderer directly to the executable
+RubberRingFollower.exe --renderer=tk
 
 # Check active renderer, GPU driver and frame timings
 Invoke-RestMethod http://127.0.0.1:8765/renderer | Format-List
@@ -65,7 +72,22 @@ Example response:
 }
 ```
 
-OpenGL support depends on the system graphics driver and transparent-window support. If OpenGL fails during startup or while rendering, the application logs the error and restores the Tk renderer with the active ring, horizontal text, pixel map, chat bubbles and visualizer state. Check `%APPDATA%\RubberRingFollower\logs\renderer.log` for details. The existing browser control panel, local API, taskbar entry, click-through behavior and `Ctrl + Alt + F12` exit shortcut are retained.
+OpenGL support depends on the system graphics driver and transparent-window support. If OpenGL fails during startup or while rendering, the application logs the error and restores the Tk renderer with the active ring, horizontal text, pixel map, chat bubbles and visualizer state. Check `%APPDATA%\RubberRingFollower\logs\renderer.log` for renderer selection and fallback details.
+
+If the application closes or shows no overlay, try forcing the safe Tk renderer:
+
+```powershell
+# For a source launch
+$env:RUBBER_RING_RENDERER = "tk"
+py rubber_ring_web.pyw
+
+# Or pass it directly to the executable
+RubberRingFollower.exe --renderer=tk
+```
+
+A fatal startup exception is now written, including its Python traceback, to `%APPDATA%\RubberRingFollower\logs\startup.log` and shown in a Windows error dialog. Animation callback errors are also caught; if the OpenGL renderer fails after startup, the app attempts one controlled switch to Tk and rebuilds the visible layers. If the Tk renderer itself fails, the app displays an error instead of silently stopping its animation loop.
+
+The existing browser control panel, local API, taskbar entry, click-through behavior and `Ctrl + Alt + F12` exit shortcut are retained.
 
 ## Twitch add-on
 
