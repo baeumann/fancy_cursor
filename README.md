@@ -6,7 +6,7 @@ A small Windows cursor overlay with a browser control panel, reminders, sound ef
 
 Get the latest builds from the [Releases page](https://github.com/baeumann/fancy_cursor/releases):
 
-- **RubberRingFollower (Windows)** — download the standalone ZIP, extract it, then run `RubberRingFollower\RubberRingFollower.exe`. The ZIP includes the runtime files beside the executable. A `.sha256` file is provided for integrity checks.
+- **RubberRingFollower (Windows)** — download the standalone ZIP, extract it, then run `RubberRingFollower.exe` directly from the extracted folder. The ZIP contains `RubberRingFollower.exe` at its top level, with the required DLL and support files beside it. A `.sha256` file is provided for integrity checks.
 - **RubberRingFollower** — the desktop overlay and browser control panel.
 - **RubberRingTwitchAddon** — Twitch EventSub notifications (follows, subs, cheers, raids and redemptions).
 - **RubberRingTwitchChat** — optional live chat bubbles beside the cursor.
@@ -108,7 +108,7 @@ py build_rubber_ring.py --main-only
 
 The output includes Nuitka's standalone `.dist` folder under `dist/` for testing and `dist/release/RubberRingFollower-windows-<architecture>-v<version>.zip` for distribution, plus a matching `.zip.sha256` checksum file. The old single-file format remains available only as an explicit opt-in with `--onefile`; it is not the recommended public download.
 
-After extracting the release ZIP, run `RubberRingFollower\RubberRingFollower.exe`. Keep the other files in the extracted folder; do not move the EXE by itself.
+After extracting the release ZIP, run `RubberRingFollower.exe` directly from the extracted folder. Keep the other files in the extracted folder; do not move the EXE by itself.
 
 ## Twitch add-on
 

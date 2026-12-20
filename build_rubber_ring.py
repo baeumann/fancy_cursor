@@ -713,7 +713,7 @@ def package_windows_standalone(artifact: Path, version: str) -> Path:
     with ZipFile(archive_path, "w", ZIP_DEFLATED) as package:
         for path in sorted(bundle_dir.rglob("*")):
             if path.is_file():
-                package.write(path, Path(APP_NAME) / path.relative_to(bundle_dir))
+                package.write(path, path.relative_to(bundle_dir))
 
     digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
     checksum_path = archive_path.with_suffix(archive_path.suffix + ".sha256")

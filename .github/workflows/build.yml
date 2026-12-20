@@ -100,6 +100,8 @@ jobs:
               archive="$(find dist/release -maxdepth 1 -type f -name '*.zip' -print -quit)"
               test -n "$archive"
               test -f "$archive.sha256"
+              # Fail the release if the ZIP does not expose the EXE at its root.
+              python -c "import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); names=z.namelist(); assert 'RubberRingFollower.exe' in names, 'RubberRingFollower.exe is missing from the ZIP root: ' + repr(names[:30])" "$archive"
               cp "$archive" package/
               cp "$archive.sha256" package/
               echo "Packaged standalone Windows distribution: $archive"
