@@ -33,6 +33,7 @@ class _DustParticle:
     age: float
     lifetime: float
     initial_opacity: int
+    radius: float
 
 
 @dataclass(slots=True)
@@ -169,6 +170,9 @@ class PygletCanvas:
                 f"{logical_size[0]}x{logical_size[1]} | "
                 f"framebuffer={framebuffer_size[0]}x{framebuffer_size[1]} | "
                 f"{window_geometry} | DPI mode=real"
+            )
+            self._renderer_info_base = self.renderer_info.replace(
+                f" | UI scale={self.ui_scale:.3f}x", "", 1
             )
 
             if on_close is not None:
@@ -315,6 +319,25 @@ class PygletCanvas:
             return family, max(1.0, size), "bold" in styles
         return str(font or "Arial"), 12.0, False
 
+    def set_ui_scale(self, value: float) -> None:
+        """Update renderer scale metadata and resize particles already in flight."""
+        new_scale = max(0.75, min(2.0, float(value)))
+        old_scale = max(0.001, self.ui_scale)
+        if abs(new_scale - old_scale) < 0.001:
+            return
+        ratio = new_scale / old_scale
+        self.ui_scale = new_scale
+        for particle in self._particles:
+            particle.radius = max(0.5, particle.radius * ratio)
+            try:
+                particle.shape.radius = particle.radius
+            except Exception:
+                pass
+            particle.velocity_x *= ratio
+            particle.velocity_y *= ratio
+        base = getattr(self, "_renderer_info_base", self.renderer_info)
+        self.renderer_info = f"{base} | UI scale={self.ui_scale:.3f}x"
+
     @property
     def has_active_particles(self) -> bool:
         """Whether transient GPU dust still needs frames to finish fading."""
@@ -379,6 +402,7 @@ class PygletCanvas:
                     age=0.0,
                     lifetime=lifetime_seconds,
                     initial_opacity=opacity,
+                    radius=radius,
                 )
             )
             created += 1

@@ -98,6 +98,9 @@ API_PORT = 8765
 # Persist reminders in the user's writable application-data directory.
 APP_DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "RubberRingFollower"
 ALERTS_FILE = APP_DATA_DIR / "alerts.json"
+UI_SETTINGS_FILE = APP_DATA_DIR / "ui_settings.json"
+MIN_UI_SCALE = 0.75
+MAX_UI_SCALE = 2.0
 
 # Windows virtual-screen metrics
 SM_XVIRTUALSCREEN = 76
@@ -565,7 +568,14 @@ HTML_UI = r"""<!DOCTYPE html>
     }
     input:focus, select:focus { border-color: #00ffaa; box-shadow: 0 0 0 2px rgb(0 255 170 / 12%); }
     input[type="color"] { width: 52px; height: 42px; padding: 3px; cursor: pointer; }
+    input[type="range"].scale-slider { width: 100%; min-height: 28px; padding: 0; border: 0; background: transparent; accent-color: #00ffaa; cursor: pointer; }
     input[type="time"], input[type="date"] { color-scheme: dark; }
+    .scale-readout { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+    .scale-readout label { margin-bottom: 5px; }
+    #overlay-scale-value { color: #00ffaa; font-size: 1.35rem; font-weight: 750; font-variant-numeric: tabular-nums; }
+    .scale-range { display: flex; justify-content: space-between; margin-top: 2px; color: #9da8af; font-size: .76rem; }
+    #scale-status { min-height: 1.4em; margin-top: 12px; color: #00ffaa; font-size: .86rem; }
+    #scale-status.error { color: #ff8585; }
     .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 16px; }
     button {
       min-height: 40px; padding: 9px 13px; border: 1px solid transparent;
@@ -631,6 +641,24 @@ HTML_UI = r"""<!DOCTYPE html>
         <p class="topbar-hint">Manage reminders or close the overlay.</p>
       </div>
             <button class="quit" id="quit-button" type="button">Quit overlay</button>
+    </section>
+
+    <section class="card scale-card" aria-label="Overlay size controls">
+      <div class="section-heading">
+        <h2>Overlay size</h2>
+        <span class="count" id="scale-mode">Loading scale…</span>
+      </div>
+      <p class="subtle">Make the cursor ring and every overlay element larger or smaller. The setting is saved on this PC and applies across all connected monitors.</p>
+      <div class="scale-readout">
+        <label for="overlay-scale">Overlay scale</label>
+        <output id="overlay-scale-value" for="overlay-scale">112%</output>
+      </div>
+      <input id="overlay-scale" class="scale-slider" type="range" min="75" max="200" step="1" value="112" aria-label="Overlay size percentage">
+      <div class="scale-range"><span>75% · Smaller</span><span>200% · Larger</span></div>
+      <div class="controls">
+        <button class="secondary" id="scale-auto" type="button">Use automatic scale</button>
+      </div>
+      <div id="scale-status" role="status" aria-live="polite"></div>
     </section>
 
     <section class="card">
@@ -806,6 +834,10 @@ HTML_UI = r"""<!DOCTYPE html>
     const pixelOffsetX = document.getElementById('pixel-offset-x');
     const pixelOffsetY = document.getElementById('pixel-offset-y');
     const pixelStatus = document.getElementById('pixel-status');
+    const overlayScale = document.getElementById('overlay-scale');
+    const overlayScaleValue = document.getElementById('overlay-scale-value');
+    const scaleMode = document.getElementById('scale-mode');
+    const scaleStatus = document.getElementById('scale-status');
     let isVisible = true;
     const statusTimers = new WeakMap();
 
@@ -895,6 +927,53 @@ HTML_UI = r"""<!DOCTYPE html>
       const value = Number.parseInt(input.value, 10);
       return Number.isFinite(value) ? value : fallback;
     }
+
+    function updateScaleReadout() {
+      const percent = Number(overlayScale.value);
+      overlayScaleValue.textContent = `${percent}%`;
+    }
+
+    function scaleModeLabel(source) {
+      const value = String(source || '').toLowerCase();
+      if (value.includes('automatic')) return 'Automatic';
+      if (value.includes('environment')) return 'Environment override';
+      return 'Custom';
+    }
+
+    async function loadOverlayScale() {
+      try {
+        const settings = await request('/scale');
+        const percent = Math.round(Number(settings.ui_scale || 1.12) * 100);
+        overlayScale.value = String(Math.max(75, Math.min(200, percent)));
+        updateScaleReadout();
+        scaleMode.textContent = scaleModeLabel(settings.ui_scale_source);
+      } catch (error) {
+        setStatus(scaleStatus, `Could not load overlay size: ${error.message}`, true);
+      }
+    }
+
+    async function applyOverlayScale(automatic = false) {
+      try {
+        const payload = automatic
+          ? { automatic: true }
+          : { scale: Number(overlayScale.value) / 100 };
+        const result = await request('/scale', { method: 'POST', body: JSON.stringify(payload) });
+        if (result.ui_scale !== undefined) {
+          overlayScale.value = String(Math.round(Number(result.ui_scale) * 100));
+          updateScaleReadout();
+          scaleMode.textContent = scaleModeLabel(result.ui_scale_source || (automatic ? 'Automatic' : 'Custom'));
+        } else {
+          scaleMode.textContent = automatic ? 'Automatic' : 'Custom';
+        }
+        setStatus(scaleStatus, automatic ? 'Automatic overlay size restored.' : `Overlay size set to ${overlayScale.value}%.`);
+      } catch (error) {
+        setStatus(scaleStatus, `Could not change overlay size: ${error.message}`, true);
+      }
+    }
+
+    overlayScale.addEventListener('input', updateScaleReadout);
+    overlayScale.addEventListener('change', () => applyOverlayScale(false));
+    document.getElementById('scale-auto').addEventListener('click', () => applyOverlayScale(true));
 
     async function loadVisualLayers() {
       try {
@@ -1094,6 +1173,7 @@ HTML_UI = r"""<!DOCTYPE html>
 
     loadAlerts();
     loadVisualLayers();
+    loadOverlayScale();
   </script>
 </body>
 </html>
@@ -1594,6 +1674,16 @@ class RingAPIHandler(BaseHTTPRequestHandler):
         if path == "/renderer":
             self._send_json(200, dict(renderer_runtime))
             return
+        if path == "/scale":
+            current_scale = float(renderer_runtime.get("ui_scale", 1.0))
+            self._send_json(200, {
+                "ui_scale": current_scale,
+                "ui_scale_source": str(renderer_runtime.get("ui_scale_source", "unknown")),
+                "minimum": MIN_UI_SCALE,
+                "maximum": MAX_UI_SCALE,
+                "step": 0.05,
+            })
+            return
         if path == "/alerts":
             self._send_json(200, {"alerts": alert_store.list_alerts()})
             return
@@ -1654,6 +1744,37 @@ class RingAPIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+
+        if path == "/scale":
+            try:
+                payload = normalize_overlay_scale_payload(self._read_json())
+                if payload.get("automatic") is True:
+                    _save_overlay_scale(None)
+                    automatic_scale, automatic_source = _detect_overlay_ui_scale(ctypes.windll.user32)
+                    update_queue.put({
+                        "action": "scale", "scale": automatic_scale,
+                        "source": automatic_source,
+                    })
+                    self._send_json(202, {
+                        "queued": True, "automatic": True,
+                        "ui_scale": automatic_scale, "ui_scale_source": automatic_source,
+                    })
+                else:
+                    value = float(payload["scale"])
+                    _save_overlay_scale(value)
+                    update_queue.put({
+                        "action": "scale", "scale": value,
+                        "source": "saved browser setting",
+                    })
+                    self._send_json(202, {
+                        "queued": True, "ui_scale": value,
+                        "ui_scale_source": "saved browser setting",
+                    })
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+                self._send_json(400, {"error": str(error)})
+            except OSError as error:
+                self._send_json(500, {"error": str(error)})
+            return
 
         if path == "/shutdown":
             update_queue.put({"action": "shutdown"})
@@ -1930,6 +2051,54 @@ def _get_virtual_screen_bounds(user32: Any) -> tuple[int, int, int, int, int]:
     return left, top, width, height, monitor_count
 
 
+def _load_saved_overlay_scale() -> float | None:
+    """Return the saved browser-selected scale, if one is available."""
+    try:
+        data = json.loads(UI_SETTINGS_FILE.read_text(encoding="utf-8"))
+        value = float(data.get("ui_scale")) if isinstance(data, dict) else None
+        if value is not None and MIN_UI_SCALE <= value <= MAX_UI_SCALE:
+            return round(value, 3)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def _save_overlay_scale(value: float | None) -> None:
+    """Persist a manual scale; None removes the override and restores auto mode."""
+    if value is None:
+        try:
+            UI_SETTINGS_FILE.unlink(missing_ok=True)
+        except OSError as error:
+            raise OSError(f"Could not reset overlay size settings: {error}") from error
+        return
+
+    scale = float(value)
+    if not MIN_UI_SCALE <= scale <= MAX_UI_SCALE:
+        raise ValueError(f"Overlay scale must be between {MIN_UI_SCALE:.2f} and {MAX_UI_SCALE:.2f}.")
+    APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = UI_SETTINGS_FILE.with_suffix(".tmp")
+    temporary.write_text(
+        json.dumps({"ui_scale": round(scale, 3)}, indent=2),
+        encoding="utf-8",
+    )
+    temporary.replace(UI_SETTINGS_FILE)
+
+
+def normalize_overlay_scale_payload(payload: object) -> dict[str, object]:
+    """Validate the browser's overlay-scale request."""
+    if not isinstance(payload, dict):
+        raise ValueError("The overlay-scale request must be a JSON object.")
+    if payload.get("automatic") is True:
+        return {"automatic": True}
+    try:
+        scale = float(payload.get("scale"))
+    except (TypeError, ValueError):
+        raise ValueError("Provide a numeric scale between 0.75 and 2.00.") from None
+    if not math.isfinite(scale) or not MIN_UI_SCALE <= scale <= MAX_UI_SCALE:
+        raise ValueError(f"Overlay scale must be between {MIN_UI_SCALE:.2f} and {MAX_UI_SCALE:.2f}.")
+    return {"scale": round(scale, 2), "automatic": False}
+
+
 def _detect_overlay_ui_scale(user32: Any) -> tuple[float, str]:
     """Choose one scale for the whole virtual desktop so monitors stay consistent.
 
@@ -1948,6 +2117,10 @@ def _detect_overlay_ui_scale(user32: Any) -> tuple[float, str]:
             raise ValueError(
                 "RUBBER_RING_UI_SCALE must be a number between 0.75 and 2.0."
             ) from exc
+
+    saved_scale = _load_saved_overlay_scale()
+    if saved_scale is not None:
+        return saved_scale, "saved browser setting"
 
     dpi_scale = 1.0
     dpi_source = "DPI unavailable"
@@ -2330,6 +2503,49 @@ class RubberRingFollower:
         except (AttributeError, OSError):
             pass
         self.hotkey_thread_id = None
+
+    def _apply_runtime_ui_scale(self, scale: float, source: str) -> None:
+        """Apply a browser-selected scale and rebuild every active visual layer."""
+        scale = max(MIN_UI_SCALE, min(MAX_UI_SCALE, float(scale)))
+        if abs(scale - self.ui_scale) < 0.001 and source == self.ui_scale_source:
+            return
+
+        self.ui_scale = round(scale, 3)
+        self.ui_scale_source = source
+        self.scaled_outline_offsets = tuple(
+            (x * self.ui_scale, y * self.ui_scale) for x, y in OUTLINE_OFFSETS
+        )
+        if self.renderer_name == "opengl" and self.canvas is not None:
+            set_scale = getattr(self.canvas, "set_ui_scale", None)
+            if callable(set_scale):
+                set_scale(self.ui_scale)
+
+        # Recreate all dimensions/fonts from their unscaled settings. Cursor
+        # positions themselves remain physical pixels and are not multiplied.
+        self._rebuild_ring()
+        self._rebuild_horizontal_text()
+        self._rebuild_pixel_map()
+
+        if self.visualizer_nodes or self.visualizer_levels:
+            visualizer_config = copy.deepcopy(self.visualizer_config)
+            visualizer_config["levels"] = list(self.visualizer_levels)
+            visualizer_config["visible"] = bool(self.visualizer_visible)
+            self.visualizer_grid_shape = None
+            self._apply_visualizer_frame(visualizer_config)
+
+        self._rebuild_chat_bubbles()
+        if self.last_toast_alert is not None:
+            toast = copy.deepcopy(self.last_toast_alert)
+            self._show_alert_toast(toast, play_sound=False, spawn_dust=False)
+
+        self._flush_overlay_paint()
+        renderer_runtime.update(
+            ui_scale=self.ui_scale,
+            ui_scale_source=self.ui_scale_source,
+        )
+        self._write_renderer_log(
+            f"Overlay scale changed to {self.ui_scale:.2f}x via {source}."
+        )
 
     def _update_renderer_metrics(self, render_ms: float) -> None:
         """Publish lightweight frame/render metrics through GET /renderer."""
@@ -3039,7 +3255,9 @@ class RubberRingFollower:
         return energy
 
 
-    def _show_alert_toast(self, alert: dict[str, object], *, play_sound: bool = True) -> None:
+    def _show_alert_toast(
+        self, alert: dict[str, object], *, play_sound: bool = True, spawn_dust: bool = True
+    ) -> None:
         """Show a high-contrast reminder card at the top-right of the screen."""
         self._clear_alert_toast()
         self.last_toast_alert = copy.deepcopy(alert)
@@ -3075,13 +3293,14 @@ class RubberRingFollower:
                 fill="#FFFFFF", font=self._ui_font(("Segoe UI", 17, "bold")),
             ),
         ]
-        self._spawn_gpu_dust(
-            [(left + self._ui(10), top + self._ui(12)),
-             (right - self._ui(10), top + self._ui(12)),
-             (left + self._ui(10), bottom - self._ui(12)),
-             (right - self._ui(10), bottom - self._ui(12))],
-            "#00FFAA", count=28, spread=8.0,
-        )
+        if spawn_dust:
+            self._spawn_gpu_dust(
+                [(left + self._ui(10), top + self._ui(12)),
+                 (right - self._ui(10), top + self._ui(12)),
+                 (left + self._ui(10), bottom - self._ui(12)),
+                 (right - self._ui(10), bottom - self._ui(12))],
+                "#00FFAA", count=28, spread=8.0,
+            )
         sound_name = str(alert.get("sound", "soothing")).strip().lower()
         if sound_name not in SOUND_PRESETS:
             sound_name = "soothing"
@@ -3110,6 +3329,7 @@ class RubberRingFollower:
         visibility_changed = False
         had_update = False
         chat_needs_refresh = False
+        requested_scale: tuple[float, str] | None = None
 
         while True:
             try:
@@ -3121,6 +3341,12 @@ class RubberRingFollower:
             if command.get("action") == "shutdown":
                 self.close()
                 return True
+            if command.get("action") == "scale":
+                requested_scale = (
+                    float(command.get("scale", self.ui_scale)),
+                    str(command.get("source", "saved browser setting")),
+                )
+                continue
             if command.get("action") == "chat_refresh":
                 chat_needs_refresh = True
                 continue
@@ -3202,6 +3428,10 @@ class RubberRingFollower:
                 if new_visibility != self.visible:
                     self.visible = new_visibility
                     visibility_changed = True
+
+        if requested_scale is not None:
+            self._apply_runtime_ui_scale(*requested_scale)
+            return True
 
         if chat_needs_refresh:
             self._rebuild_chat_bubbles()

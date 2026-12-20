@@ -96,9 +96,33 @@ desktop, so ring text and outlines, horizontal text, pixel maps, Twitch chat
 bubbles, reminder cards, audio spectrum cells and GPU dust retain a consistent
 appearance as the cursor moves between monitors. The default is slightly larger
 than the previous renderer on 1080p displays and grows for higher-resolution or
-higher-DPI displays.
+higher-DPI displays. You can also adjust it at any time from the **Overlay size**
+slider near the top of the browser control panel. The slider ranges from 75% to
+200%, applies immediately to the ring and all active overlay layers, and saves
+your choice for the next launch. Use **Use automatic scale** to remove the saved
+manual setting and return to display-based detection.
 
-To override the automatic scale, set `RUBBER_RING_UI_SCALE` before launching:
+The same setting is available through the local API:
+
+```http
+GET  /scale
+POST /scale
+Content-Type: application/json
+```
+
+Set a custom size (for example 135%):
+
+```json
+{ "scale": 1.35 }
+```
+
+Restore automatic detection:
+
+```json
+{ "automatic": true }
+```
+
+To override the automatic scale at process startup, set `RUBBER_RING_UI_SCALE`:
 
 ```powershell
 # Slightly smaller than the automatic value
@@ -111,10 +135,12 @@ $env:RUBBER_RING_UI_SCALE = "1.30"
 Remove-Item Env:RUBBER_RING_UI_SCALE -ErrorAction SilentlyContinue
 ```
 
-The override accepts values from `0.75` to `2.0`. The selected scale and its
-source are available from `http://127.0.0.1:8765/renderer` as `ui_scale` and
-`ui_scale_source`. The same scale is deliberately used on all connected
-monitors instead of changing size while crossing display boundaries.
+The slider and environment override accept values from `0.75` to `2.0`. The
+selected scale and its source are available from `http://127.0.0.1:8765/renderer`
+and `GET /scale` as `ui_scale` and `ui_scale_source`. Manual slider settings are
+stored in `%APPDATA%\RubberRingFollower\ui_settings.json`. The same scale is
+deliberately used on all connected monitors instead of changing size while
+crossing display boundaries.
 
 Example response:
 
