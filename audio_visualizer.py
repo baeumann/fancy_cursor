@@ -37,7 +37,7 @@ def load_audio_libraries() -> tuple[Any, Any]:
     except ImportError as exc:
         raise VisualizerError(
             "Audio dependencies are missing. Install them with: "
-            "python -m pip install soundcard==0.4.6 numpy==2.5.5"
+            'python -m pip install "soundcard==0.4.6" "numpy>=1.26,<2.5"'
         ) from exc
     return sc, np
 

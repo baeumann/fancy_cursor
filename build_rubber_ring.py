@@ -2,9 +2,10 @@
 """Build Rubber Ring Follower with Nuitka for the current host platform.
 
 Usage (from the folder containing this file):
-    python build_rubber_ring.py                 # build the desktop overlay
-    python build_rubber_ring.py --twitch-addon   # build the Twitch connector
-    python build_rubber_ring.py --audio-visualizer  # build the audio visualizer
+    python build_rubber_ring.py                    # build all three executables
+    python build_rubber_ring.py --main-only        # build only the desktop overlay
+    python build_rubber_ring.py --twitch-addon     # build only the Twitch connector
+    python build_rubber_ring.py --audio-visualizer # build only the audio visualizer
 
 Optional: --standalone, --debug-console, --version 1.2.0.0
 
@@ -39,7 +40,7 @@ TWITCH_PRODUCT_NAME = "Rubber Ring Twitch Add-on"
 TWITCH_FILE_DESCRIPTION = "Twitch EventSub connector for Rubber Ring Follower"
 TWITCH_API_VERSION = "4.6.1"
 SOUNDCARD_VERSION = "0.4.6"
-NUMPY_VERSION = "2.5.5"
+NUMPY_REQUIREMENT = "numpy>=1.26,<2.5"
 NUITKA_VERSION = "4.4.4"
 DEFAULT_VERSION = "1.0.0.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -275,15 +276,20 @@ def build_twitch_addon(*, host: str, version: str, skip_install: bool) -> int:
 
 
 def ensure_audio_dependencies(*, skip_install: bool) -> None:
-    """Install pinned SoundCard and NumPy versions for repeatable builds."""
+    """Install SoundCard and a NumPy version compatible with this Python.
+
+    NumPy 2.5.x currently requires Python 3.12 or newer. The bounded
+    requirement lets pip select the newest compatible NumPy for the local
+    interpreter instead of failing on older Python versions.
+    """
+    check_code = (
+        "from importlib.metadata import version; "
+        "parts=tuple(int(part) for part in version('numpy').split('.')[:2]); "
+        f"assert version('SoundCard') == '{SOUNDCARD_VERSION}' and "
+        "(1, 26) <= parts < (2, 5)"
+    )
     check = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from importlib.metadata import version; "
-            f"assert version('SoundCard') == '{SOUNDCARD_VERSION}' and "
-            f"version('numpy') == '{NUMPY_VERSION}'",
-        ],
+        [sys.executable, "-c", check_code],
         cwd=SCRIPT_DIR,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -291,18 +297,43 @@ def ensure_audio_dependencies(*, skip_install: bool) -> None:
     )
     if check.returncode == 0:
         return
+
+    install_hint = (
+        f'"{sys.executable}" -m pip install '
+        f'"soundcard=={SOUNDCARD_VERSION}" "{NUMPY_REQUIREMENT}"'
+    )
     if skip_install:
         raise SystemExit(
-            f"Audio dependencies are missing or mismatched. Install with: "
-            f'"{sys.executable}" -m pip install "soundcard=={SOUNDCARD_VERSION}" "numpy=={NUMPY_VERSION}"'
+            "Audio dependencies are missing or incompatible. Install them with: "
+            + install_hint
         )
+
     run(
         [
-            sys.executable, "-m", "pip", "install", "--upgrade",
-            f"soundcard=={SOUNDCARD_VERSION}", f"numpy=={NUMPY_VERSION}",
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            f"soundcard=={SOUNDCARD_VERSION}",
+            NUMPY_REQUIREMENT,
         ],
-        description=f"Installing SoundCard {SOUNDCARD_VERSION} and NumPy {NUMPY_VERSION}",
+        description=(
+            f"Installing SoundCard {SOUNDCARD_VERSION} and a Python-compatible "
+            f"NumPy version ({NUMPY_REQUIREMENT})"
+        ),
     )
+
+    verify = subprocess.run(
+        [sys.executable, "-c", check_code],
+        cwd=SCRIPT_DIR,
+        check=False,
+    )
+    if verify.returncode != 0:
+        raise RuntimeError(
+            "Audio dependencies were installed, but their versions are still "
+            "incompatible. Try: " + install_hint
+        )
 
 
 def clean_audio_visualizer_output() -> None:
@@ -515,76 +546,16 @@ def find_artifact(*, host: str, standalone: bool) -> Path | None:
     return None
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Build Rubber Ring Follower with Nuitka for the current host OS."
-    )
-    parser.add_argument(
-        "--twitch-addon",
-        action="store_true",
-        help="Build twitch_auth.py as a separate one-file console executable.",
-    )
-    parser.add_argument(
-        "--audio-visualizer",
-        action="store_true",
-        help="Build audio_visualizer.py as a separate one-file console executable.",
-    )
-    parser.add_argument(
-        "--standalone",
-        action="store_true",
-        help="Create a folder-based distribution instead of a one-file build (main app only).",
-    )
-    parser.add_argument(
-        "--debug-console",
-        action="store_true",
-        help="Keep/show console output where the host platform supports it.",
-    )
-    parser.add_argument(
-        "--skip-install",
-        action="store_true",
-        help="Do not install Nuitka automatically if it is missing.",
-    )
-    parser.add_argument(
-        "--version",
-        type=validate_version,
-        default=DEFAULT_VERSION,
-        help=f"Numeric app version (default: {DEFAULT_VERSION}).",
-    )
-    parser.add_argument(
-        "--experimental-nonwindows-build",
-        "--skip-runtime-check",
-        dest="experimental_nonwindows_build",
-        action="store_true",
-        help=(
-            "EXPERIMENTAL: allow compile-only macOS/Linux builds. The current "
-            "cursor overlay remains Windows-only, so these binaries are not "
-            "runtime-supported yet. The old --skip-runtime-check alias still works."
-        ),
-    )
-    args = parser.parse_args()
-
-    host = detect_host()
-    if host not in {"windows", "macos", "linux"}:
-        print(f"ERROR: Unsupported build host: {platform.system()}", file=sys.stderr)
-        return 2
-
-    if args.twitch_addon and args.audio_visualizer:
-        parser.error("Choose only one add-on target per build command.")
-    if args.twitch_addon or args.audio_visualizer:
-        if args.standalone or args.debug_console:
-            parser.error("--standalone and --debug-console apply only to the main desktop application.")
-        if args.twitch_addon:
-            return build_twitch_addon(
-                host=host,
-                version=args.version,
-                skip_install=args.skip_install,
-            )
-        return build_audio_visualizer(
-            host=host,
-            version=args.version,
-            skip_install=args.skip_install,
-        )
-
+def build_main_application(
+    *,
+    host: str,
+    standalone: bool,
+    debug_console: bool,
+    version: str,
+    skip_install: bool,
+    experimental_nonwindows_build: bool,
+) -> int:
+    """Build the main desktop overlay for the current host platform."""
     if not SOURCE_FILE.is_file():
         print(
             f"ERROR: Could not find {SOURCE_FILE.name}.\n"
@@ -593,7 +564,7 @@ def main() -> int:
         )
         return 2
 
-    if host != "windows" and not args.experimental_nonwindows_build:
+    if host != "windows" and not experimental_nonwindows_build:
         print(
             "ERROR: This source is not runtime-portable yet. It uses Windows-specific "
             "cursor APIs, transparent-color window styling, click-through styles, and "
@@ -606,7 +577,7 @@ def main() -> int:
         )
         return 2
 
-    if host != "windows" and args.experimental_nonwindows_build:
+    if host != "windows" and experimental_nonwindows_build:
         print(
             "WARNING: EXPERIMENTAL COMPILE ONLY. The generated macOS/Linux binary "
             "will not run as a cursor-following overlay until the Win32 overlay "
@@ -621,29 +592,29 @@ def main() -> int:
     print(f"Host:    {platform.system()} ({sys.platform})")
     print(f"Python:  {sys.executable}")
     print(f"Source:  {SOURCE_FILE}")
-    print(f"Version: {args.version}")
+    print(f"Version: {version}")
     mode_label = (
-        "standalone folder" if args.standalone
+        "standalone folder" if standalone
         else ("platform-aware app mode" if host in {"macos", "linux"} else "app/one-file")
     )
     print(f"Mode:    {mode_label}")
-    print(f"Console: {'debug' if args.debug_console else 'normal GUI/default'}")
+    print(f"Console: {'debug' if debug_console else 'normal GUI/default'}")
 
     try:
-        ensure_nuitka(skip_install=args.skip_install)
+        ensure_nuitka(skip_install=skip_install)
         clean_previous_output()
         run(
             make_command(
                 host=host,
-                standalone=args.standalone,
-                debug_console=args.debug_console,
-                version=args.version,
+                standalone=standalone,
+                debug_console=debug_console,
+                version=version,
             ),
             description=f"Compiling Rubber Ring Follower for {platform.system()}",
         )
     except subprocess.CalledProcessError as error:
         print(
-            f"\nERROR: Build command failed with exit code {error.returncode}.",
+            f"\nERROR: Main application build failed with exit code {error.returncode}.",
             file=sys.stderr,
         )
         return error.returncode or 1
@@ -654,7 +625,7 @@ def main() -> int:
         print(f"\nERROR: {error}", file=sys.stderr)
         return 2
 
-    artifact = find_artifact(host=host, standalone=args.standalone)
+    artifact = find_artifact(host=host, standalone=standalone)
     if artifact is None:
         print(
             "\nERROR: Nuitka finished, but the expected executable/app bundle "
@@ -663,15 +634,138 @@ def main() -> int:
         )
         return 1
 
-    print("\n" + "=" * 68)
-    print(" BUILD SUCCESSFUL")
-    print("=" * 68)
+    print("\nMAIN APPLICATION BUILD SUCCESSFUL")
     print(f"Artifact: {artifact}")
     print("When launched, the control panel is configured to open automatically.")
     print("API address: http://127.0.0.1:8765")
     if host != "windows":
         print("WARNING: This is a compile-only experimental artifact; the overlay backend is Windows-only.")
     print(f"Output directory: {DIST_DIR}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build all Rubber Ring Follower executables for the current host OS. "
+            "With no target option, the main app, Twitch add-on and audio visualizer are built."
+        ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    targets = parser.add_mutually_exclusive_group()
+    targets.add_argument(
+        "--all",
+        action="store_true",
+        help="Build all three executables (this is also the default).",
+    )
+    targets.add_argument(
+        "--main-only",
+        action="store_true",
+        help="Build only RubberRingFollower.",
+    )
+    targets.add_argument(
+        "--twitch-addon",
+        action="store_true",
+        help="Build only twitch_auth.py as a one-file console executable.",
+    )
+    targets.add_argument(
+        "--audio-visualizer",
+        action="store_true",
+        help="Build only audio_visualizer.py as a one-file console executable.",
+    )
+    parser.add_argument(
+        "--standalone",
+        action="store_true",
+        help="Use a folder-based distribution for the main app (also applies in --all mode).",
+    )
+    parser.add_argument(
+        "--debug-console",
+        action="store_true",
+        help="Keep/show console output for the main app where supported.",
+    )
+    parser.add_argument(
+        "--skip-install",
+        action="store_true",
+        help="Do not install missing or incompatible build/runtime dependencies automatically.",
+    )
+    parser.add_argument(
+        "--version",
+        type=validate_version,
+        default=DEFAULT_VERSION,
+        help=f"Numeric app version (default: {DEFAULT_VERSION}).",
+    )
+    parser.add_argument(
+        "--experimental-nonwindows-build",
+        "--skip-runtime-check",
+        dest="experimental_nonwindows_build",
+        action="store_true",
+        help=(
+            "Allow the Windows-only main overlay to be compile-tested on macOS/Linux. "
+            "This does not make the overlay runtime-compatible with those systems."
+        ),
+    )
+    args = parser.parse_args()
+
+    host = detect_host()
+    if host not in {"windows", "macos", "linux"}:
+        print(f"ERROR: Unsupported build host: {platform.system()}", file=sys.stderr)
+        return 2
+
+    # No target selector means build all three. --all is an explicit alias.
+    build_all = not (args.main_only or args.twitch_addon or args.audio_visualizer)
+    selected_targets = (
+        ["main", "twitch", "audio"] if build_all
+        else (["main"] if args.main_only
+              else (["twitch"] if args.twitch_addon else ["audio"]))
+    )
+
+    if selected_targets != ["main"] and (args.standalone or args.debug_console):
+        if not build_all:
+            parser.error("--standalone and --debug-console apply only to the main application.")
+        print(
+            "[build] Note: --standalone/--debug-console apply only to the main app; "
+            "the companion executables keep their normal console settings.",
+            flush=True,
+        )
+
+    if "main" in selected_targets:
+        result = build_main_application(
+            host=host,
+            standalone=args.standalone,
+            debug_console=args.debug_console,
+            version=args.version,
+            skip_install=args.skip_install,
+            experimental_nonwindows_build=args.experimental_nonwindows_build,
+        )
+        if result != 0:
+            return result
+
+    if "twitch" in selected_targets:
+        result = build_twitch_addon(
+            host=host,
+            version=args.version,
+            skip_install=args.skip_install,
+        )
+        if result != 0:
+            return result
+
+    if "audio" in selected_targets:
+        result = build_audio_visualizer(
+            host=host,
+            version=args.version,
+            skip_install=args.skip_install,
+        )
+        if result != 0:
+            return result
+
+    print("\n" + "=" * 68)
+    print(" ALL REQUESTED BUILDS COMPLETED SUCCESSFULLY")
+    print("=" * 68)
+    print(f"Host platform: {platform.system()}")
+    print(f"Targets: {', '.join(selected_targets)}")
+    print(f"Output directory: {DIST_DIR}")
+    if host != "windows" and "main" in selected_targets:
+        print("Note: the main overlay is an experimental compile-only artifact on this platform.")
     return 0
 
 

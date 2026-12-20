@@ -85,11 +85,11 @@ jobs:
 
       - name: Build Windows executable
         if: matrix.platform == 'windows'
-        run: python build_rubber_ring.py --version 1.0.0.0
+        run: python build_rubber_ring.py --main-only --version 1.0.0.0
 
       - name: Build macOS/Linux experimental artifact
         if: matrix.platform != 'windows'
-        run: python build_rubber_ring.py --experimental-nonwindows-build --version 1.0.0.0
+        run: python build_rubber_ring.py --main-only --experimental-nonwindows-build --version 1.0.0.0
 
       - name: Package build output for download and release
         shell: bash

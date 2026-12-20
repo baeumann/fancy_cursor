@@ -99,7 +99,7 @@ py twitch_auth.py
 Install and run the audio visualizer:
 
 ```powershell
-py -m pip install "soundcard==0.4.6" "numpy==2.5.5"
+py -m pip install "soundcard==0.4.6" "numpy>=1.26,<2.5"
 py audio_visualizer.py
 ```
 
@@ -107,20 +107,42 @@ For capture troubleshooting, list devices with `py audio_visualizer.py --list-de
 
 ## Build locally with Nuitka
 
-Run these commands from the repository folder on the platform you are building for. Nuitka builds for the OS it runs on; it does not create Windows binaries from Linux or macOS.
+Run one command from the repository folder to build all three executables for the computer you're using:
 
 ```powershell
-# Main desktop application
 py build_rubber_ring.py
+```
 
-# Twitch companion
+The builder installs the required build dependencies and a NumPy version compatible with your Python interpreter when needed, then runs the targets in order: main application, Twitch add-on, then audio visualizer. For the visualizer it uses `numpy>=1.26,<2.5` rather than forcing one NumPy release: pip selects the newest release in that range that supports the Python version being used. The upper bound avoids NumPy 2.5.x, which requires Python 3.12 or newer. The three outputs are kept in separate folders under `dist/` so one build does not overwrite another:
+
+On Windows, the output is arranged like this (the executable names use `.bin` on Linux and macOS; the main macOS app is packaged as `.app`):
+
+```text
+ dist/
+ ├── RubberRingFollower.exe
+ ├── twitch-addon/
+ │   └── RubberRingTwitchAddon.exe
+ └── audio-visualizer/
+     └── RubberRingAudioVisualizer.exe
+```
+
+To build just one program, use a target option:
+
+```powershell
+py build_rubber_ring.py --main-only
 py build_rubber_ring.py --twitch-addon
-
-# Audio visualizer
 py build_rubber_ring.py --audio-visualizer
 ```
 
-The builder installs pinned dependencies automatically. The Twitch and audio companions are console applications so their setup messages, device information and errors remain visible. Output is written under `dist/`.
+On Windows, the main application build produces the usable cursor overlay. The main overlay still uses Windows-specific APIs. On macOS or Linux, the default all-target command stops at the main overlay unless you explicitly allow its experimental compile-only build:
+
+```bash
+python3 build_rubber_ring.py --experimental-nonwindows-build
+```
+
+That override does not make the main overlay run on macOS/Linux; it only allows Nuitka to compile it for testing. If you only need the portable companion tools on those systems, build them individually with `--twitch-addon` and `--audio-visualizer`.
+
+Nuitka builds for the OS it runs on; it does not cross-compile Windows binaries from Linux/macOS or vice versa. The Twitch and audio companions are console applications so their setup messages, device information and errors remain visible.
 
 ## GitHub builds and releases
 
@@ -181,3 +203,7 @@ For example, the following sends one alert with a built-in sound:
 ## Notes
 
 The overlay API is for local integrations. Companion programs should use `127.0.0.1`, check `/health` before sending events, and stop their own loops when closed. The visualizer sends amplitude levels only; captured audio stays in memory and is not written to disk.
+
+### Windows build warning
+
+Nuitka may print `Cannot find Windows Runtime DLLs to include, requiring them to be installed on target systems.` This is a warning, not a build failure. It means the build machine did not have redistributable runtime DLLs available for Nuitka to bundle; the target Windows PC may need the appropriate Microsoft runtime installed. A build only failed if Nuitka or the build script exits with a non-zero status. If the visualizer dependency install fails, use `py -m pip install "soundcard==0.4.6" "numpy>=1.26,<2.5"` and rerun the build.
