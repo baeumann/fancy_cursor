@@ -6,6 +6,7 @@ A small Windows cursor overlay with a browser control panel, reminders, sound ef
 
 Get the latest builds from the [Releases page](https://github.com/baeumann/fancy_cursor/releases):
 
+- **RubberRingFollower (Windows)** — download `RubberRingFollower-windows-X64.exe` and run it directly. A matching `.sha256` checksum file is provided.
 - **RubberRingFollower** — the desktop overlay and browser control panel.
 - **RubberRingTwitchAddon** — Twitch EventSub notifications (follows, subs, cheers, raids and redemptions).
 - **RubberRingTwitchChat** — optional live chat bubbles beside the cursor.
@@ -94,6 +95,26 @@ RubberRingFollower.exe --renderer=tk
 A fatal startup exception is now written, including its Python traceback, to `%APPDATA%\RubberRingFollower\logs\startup.log` and shown in a Windows error dialog. Animation callback errors are also caught; if the OpenGL renderer fails after startup, the app attempts one controlled switch to Tk and rebuilds the visible layers. If the Tk renderer itself fails, the app displays an error instead of silently stopping its animation loop.
 
 The existing browser control panel, local API, taskbar entry, click-through behavior and `Ctrl + Alt + F12` exit shortcut are retained.
+
+## Windows executable packaging
+
+The Windows main application is built with Nuitka **one-file mode** by default. The release contains one directly downloadable `RubberRingFollower-windows-X64.exe` plus a SHA-256 checksum. There is no ZIP or DLL/PYD support folder for the main Windows application.
+
+Run the local builder with no options to build the main app and all companion programs for the current computer:
+
+```powershell
+py build_rubber_ring.py
+```
+
+The main application is written to `dist\RubberRingFollower.exe`. To build only the main application:
+
+```powershell
+py build_rubber_ring.py --main-only
+```
+
+The folder-based Nuitka standalone build remains available only when explicitly requested with `--standalone`. That optional mode produces a folder and a ZIP for users who specifically need the non-onefile distribution. It is not used by the normal local build or the public Windows release.
+
+One-file executables can still be flagged by antivirus heuristics, especially when unsigned. Do not disable antivirus or add broad exclusions. Check the exact detection and submit suspected false positives to the security vendor.
 
 ## Twitch add-on
 
@@ -230,12 +251,11 @@ py build_rubber_ring.py
 
 Keep `gpu_renderer.py` next to `rubber_ring_web.pyw`; the builder checks for it and bundles it into the main executable. When running from source rather than building the executable, install the GPU renderer with `py -m pip install pyglet==2.1.19`. The builder installs Pyglet for the GPU renderer, SoundCard, CFFI (including its native `_cffi_backend` extension) and a NumPy version compatible with your Python interpreter when needed, then runs the targets in order: main application, Twitch alerts add-on, optional Twitch chat add-on, then audio visualizer. For the visualizer it uses `numpy>=1.26,<2.5` rather than forcing one NumPy release: pip selects the newest release in that range that supports the Python version being used. The upper bound avoids NumPy 2.5.x, which requires Python 3.12 or newer. The outputs are kept in separate folders under `dist/` so one build does not overwrite another:
 
-On Windows, the main app builds as a **single self-contained `RubberRingFollower.exe`** by default. Nuitka one-file mode bundles the Python runtime and required DLL/PYD dependencies inside that executable; you do not need to distribute a folder of support files or a ZIP for the main app.
+On Windows, the output is arranged like this (the executable names use `.bin` on Linux and macOS; the main macOS app is packaged as `.app`):
 
 ```text
  dist/
  ├── RubberRingFollower.exe
- ├── RubberRingFollower.exe.sha256
  ├── twitch-addon/
  │   └── RubberRingTwitchAddon.exe
  ├── twitch-chat-addon/
@@ -244,11 +264,6 @@ On Windows, the main app builds as a **single self-contained `RubberRingFollower
      └── RubberRingAudioVisualizer.exe
 ```
 
-Run `dist\RubberRingFollower.exe` directly. The `.sha256` file contains its SHA-256 checksum. The main Windows GitHub Release attaches `RubberRingFollower-windows-x64.exe` directly, not a ZIP archive. The Twitch and audio companion packages are published separately.
-
-Nuitka one-file mode extracts bundled runtime components into a temporary location when launched. This is normal for one-file applications and can take slightly longer to start. Since unsigned one-file executables can attract antivirus heuristics, keep the checksum with the download and submit any suspected false positive to the relevant antivirus vendor. Do not disable antivirus or add an exclusion just to run the app.
-
-If you explicitly need a folder-based development build with visible support files, use `py build_rubber_ring.py --main-only --standalone`. That optional mode is not used for the public Windows release.
 To build just one program, use a target option:
 
 ```powershell
@@ -275,7 +290,7 @@ GitHub Actions builds the main application, Twitch alerts add-on, optional Twitc
 - A push to `main` or `master` creates downloadable Actions artifacts.
 - Pushing a new version tag such as `v1.1.0` builds all targets and publishes a GitHub Release with the compiled packages attached.
 
-The Windows desktop app is the supported Rubber Ring overlay build. macOS/Linux desktop overlay outputs are experimental compile artifacts. The audio and Twitch companions compile for all three platforms, but the complete integration still requires a working local Rubber Ring API server. The main cursor overlay is currently supported on Windows. The Windows main-app release asset is the single `RubberRingFollower-windows-x64.exe` executable with a separate SHA-256 checksum.
+The Windows desktop app is the supported Rubber Ring overlay build. macOS/Linux desktop overlay outputs are experimental compile artifacts. The audio and Twitch companions compile for all three platforms, but the complete integration still requires a working local Rubber Ring API server. The main cursor overlay is currently supported on Windows.
 
 ## Local API
 

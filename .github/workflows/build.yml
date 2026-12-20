@@ -103,8 +103,8 @@ jobs:
                 find dist -maxdepth 4 -type f -printf '%p (%s bytes)\n' || true
                 exit 1
               fi
-              # Confirm this is a real Windows PE executable, not a support-file folder.
-              python -c "import pathlib,struct,sys; p=pathlib.Path(sys.argv[1]); data=p.read_bytes(); assert data[:2] == b'MZ', 'Missing DOS/PE header'; offset=struct.unpack_from('<I',data,0x3c)[0]; assert data[offset:offset+4] == b'PE\0\0', 'Invalid PE signature'; assert len(data) > 1024*1024, f'Unexpectedly small EXE: {len(data)} bytes'; print(f'Verified single Windows PE executable: {p} ({len(data):,} bytes)')" "$exe"
+              # Verify the PE signature so a support folder or random file cannot be published.
+              python -c "import pathlib,struct,sys; p=pathlib.Path(sys.argv[1]); data=p.read_bytes(); assert data[:2] == b'MZ', 'Missing DOS/PE header'; offset=struct.unpack_from('<I',data,0x3c)[0]; assert data[offset:offset+4] == b'PE\0\0', 'Invalid PE signature'; assert len(data) > 1024*1024, f'Unexpectedly small EXE: {len(data)} bytes'; print(f'Verified single Windows EXE: {p} ({len(data):,} bytes)')" "$exe"
               cp "$exe" "package/RubberRingFollower-windows-${{ runner.arch }}.exe"
               python -c "import hashlib,pathlib; p=pathlib.Path('package/RubberRingFollower-windows-${{ runner.arch }}.exe'); d=hashlib.sha256(p.read_bytes()).hexdigest(); p.with_suffix(p.suffix+'.sha256').write_text(f'{d}  {p.name}\n', encoding='utf-8'); print('SHA-256:', d)"
               ;;
