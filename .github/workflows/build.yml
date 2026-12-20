@@ -69,11 +69,31 @@ jobs:
 
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential patchelf ccache tk-dev tcl-dev
-          ccache -M 500M
+          set -euo pipefail
+          shopt -s nullglob
 
+          # The hosted Ubuntu image can include an optional Microsoft apt feed.
+          # Rubber Ring does not use it; a transient 403 must not block Ubuntu packages.
+          for source_file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [[ -f "$source_file" ]] || continue
+            if grep -qi 'packages.microsoft.com' "$source_file"; then
+              echo "Disabling optional Microsoft apt source: $source_file"
+              sudo mv "$source_file" "${source_file}.disabled"
+            fi
+          done
+          if [[ -f /etc/apt/sources.list ]] && grep -qi 'packages.microsoft.com' /etc/apt/sources.list; then
+            echo "Disabling Microsoft apt entries in /etc/apt/sources.list"
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
+          if grep -Rqi --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d 2>/dev/null; then
+            echo "::error::A Microsoft apt source remains enabled."
+            exit 1
+          fi
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::https::Timeout=30
+          sudo apt-get install -y --no-install-recommends build-essential patchelf ccache tk-dev tcl-dev
+          ccache -M 500M
       - name: Install macOS compiler cache
         if: matrix.platform == 'macos'
         run: |
@@ -188,11 +208,31 @@ jobs:
 
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential patchelf ccache
-          ccache -M 500M
+          set -euo pipefail
+          shopt -s nullglob
 
+          # The hosted Ubuntu image can include an optional Microsoft apt feed.
+          # Rubber Ring does not use it; a transient 403 must not block Ubuntu packages.
+          for source_file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [[ -f "$source_file" ]] || continue
+            if grep -qi 'packages.microsoft.com' "$source_file"; then
+              echo "Disabling optional Microsoft apt source: $source_file"
+              sudo mv "$source_file" "${source_file}.disabled"
+            fi
+          done
+          if [[ -f /etc/apt/sources.list ]] && grep -qi 'packages.microsoft.com' /etc/apt/sources.list; then
+            echo "Disabling Microsoft apt entries in /etc/apt/sources.list"
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
+          if grep -Rqi --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d 2>/dev/null; then
+            echo "::error::A Microsoft apt source remains enabled."
+            exit 1
+          fi
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::https::Timeout=30
+          sudo apt-get install -y --no-install-recommends build-essential patchelf ccache
+          ccache -M 500M
       - name: Install macOS compiler cache
         if: matrix.platform == 'macos'
         run: |
@@ -290,11 +330,31 @@ jobs:
 
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential patchelf ccache
-          ccache -M 500M
+          set -euo pipefail
+          shopt -s nullglob
 
+          # The hosted Ubuntu image can include an optional Microsoft apt feed.
+          # Rubber Ring does not use it; a transient 403 must not block Ubuntu packages.
+          for source_file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [[ -f "$source_file" ]] || continue
+            if grep -qi 'packages.microsoft.com' "$source_file"; then
+              echo "Disabling optional Microsoft apt source: $source_file"
+              sudo mv "$source_file" "${source_file}.disabled"
+            fi
+          done
+          if [[ -f /etc/apt/sources.list ]] && grep -qi 'packages.microsoft.com' /etc/apt/sources.list; then
+            echo "Disabling Microsoft apt entries in /etc/apt/sources.list"
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
+          if grep -Rqi --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d 2>/dev/null; then
+            echo "::error::A Microsoft apt source remains enabled."
+            exit 1
+          fi
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::https::Timeout=30
+          sudo apt-get install -y --no-install-recommends build-essential patchelf ccache
+          ccache -M 500M
       - name: Install macOS compiler cache
         if: matrix.platform == 'macos'
         run: |
@@ -392,11 +452,31 @@ jobs:
 
       - name: Install Linux audio and compiler dependencies
         if: matrix.platform == 'linux'
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential patchelf ccache libpulse0 libpulse-dev
-          ccache -M 500M
+          set -euo pipefail
+          shopt -s nullglob
 
+          # The hosted Ubuntu image can include an optional Microsoft apt feed.
+          # Rubber Ring does not use it; a transient 403 must not block Ubuntu packages.
+          for source_file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [[ -f "$source_file" ]] || continue
+            if grep -qi 'packages.microsoft.com' "$source_file"; then
+              echo "Disabling optional Microsoft apt source: $source_file"
+              sudo mv "$source_file" "${source_file}.disabled"
+            fi
+          done
+          if [[ -f /etc/apt/sources.list ]] && grep -qi 'packages.microsoft.com' /etc/apt/sources.list; then
+            echo "Disabling Microsoft apt entries in /etc/apt/sources.list"
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
+          if grep -Rqi --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d 2>/dev/null; then
+            echo "::error::A Microsoft apt source remains enabled."
+            exit 1
+          fi
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::https::Timeout=30
+          sudo apt-get install -y --no-install-recommends build-essential patchelf ccache libpulse0 libpulse-dev
+          ccache -M 500M
       - name: Install macOS compiler cache
         if: matrix.platform == 'macos'
         run: |

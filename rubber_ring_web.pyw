@@ -134,6 +134,8 @@ sound_queue: queue.Queue[dict[str, object] | None] = queue.Queue()
 renderer_runtime: dict[str, object] = {
     "backend": "starting",
     "info": "Renderer has not initialized yet.",
+    "ui_scale": 1.0,
+    "ui_scale_source": "not initialized",
     "fps": 0.0,
     "frame_ms": 0.0,
     "render_ms": 0.0,
@@ -1928,6 +1930,48 @@ def _get_virtual_screen_bounds(user32: Any) -> tuple[int, int, int, int, int]:
     return left, top, width, height, monitor_count
 
 
+def _detect_overlay_ui_scale(user32: Any) -> tuple[float, str]:
+    """Choose one scale for the whole virtual desktop so monitors stay consistent.
+
+    The scale is based on the primary display's effective DPI and physical
+    resolution, with a modest 1.12x minimum so 1080p displays also benefit from
+    the slightly larger default graphics. RUBBER_RING_UI_SCALE can override it.
+    """
+    override = os.environ.get("RUBBER_RING_UI_SCALE", "").strip()
+    if override:
+        try:
+            value = float(override)
+            if not 0.75 <= value <= 2.0:
+                raise ValueError("scale must be between 0.75 and 2.0")
+            return value, "environment override"
+        except ValueError as exc:
+            raise ValueError(
+                "RUBBER_RING_UI_SCALE must be a number between 0.75 and 2.0."
+            ) from exc
+
+    dpi_scale = 1.0
+    dpi_source = "DPI unavailable"
+    try:
+        get_dpi = getattr(user32, "GetDpiForSystem", None)
+        if get_dpi is not None:
+            get_dpi.argtypes = []
+            get_dpi.restype = wintypes.UINT
+            dpi = int(get_dpi())
+            if dpi >= 96:
+                dpi_scale = dpi / 96.0
+                dpi_source = f"system DPI {dpi}"
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+
+    try:
+        primary_height = max(1, int(user32.GetSystemMetrics(1)))  # SM_CYSCREEN
+    except (AttributeError, OSError, TypeError, ValueError):
+        primary_height = 1080
+    resolution_scale = math.sqrt(primary_height / 1080.0)
+    scale = min(1.5, max(1.12, dpi_scale, resolution_scale))
+    return round(scale, 3), f"automatic ({dpi_source}, primary height {primary_height}px)"
+
+
 # ---------------------------------------------------------------------------
 # Cursor-following overlay
 # ---------------------------------------------------------------------------
@@ -1941,6 +1985,10 @@ class RubberRingFollower:
         # Must happen before Tk/Pyglet creates a window or screen metrics are
         # queried; otherwise mixed-DPI displays can use inconsistent units.
         self.dpi_awareness = _enable_per_monitor_dpi_awareness(self.user32)
+        self.ui_scale, self.ui_scale_source = _detect_overlay_ui_scale(self.user32)
+        self.scaled_outline_offsets = tuple(
+            (x * self.ui_scale, y * self.ui_scale) for x, y in OUTLINE_OFFSETS
+        )
         (
             self.screen_left,
             self.screen_top,
@@ -1950,6 +1998,8 @@ class RubberRingFollower:
         ) = _get_virtual_screen_bounds(self.user32)
         renderer_runtime.update(
             dpi_awareness=self.dpi_awareness,
+            ui_scale=self.ui_scale,
+            ui_scale_source=self.ui_scale_source,
             virtual_screen={
                 "left": self.screen_left,
                 "top": self.screen_top,
@@ -1993,6 +2043,7 @@ class RubberRingFollower:
                     self.screen_height,
                     screen_left=self.screen_left,
                     screen_top=self.screen_top,
+                    ui_scale=self.ui_scale,
                     on_close=lambda: update_queue.put({"action": "shutdown"}),
                 )
                 self.renderer_name = "opengl"
@@ -2003,7 +2054,8 @@ class RubberRingFollower:
                     f"DPI: {self.dpi_awareness}; virtual desktop="
                     f"({self.screen_left},{self.screen_top}) "
                     f"{self.screen_width}x{self.screen_height}; "
-                    f"monitors={self.monitor_count}; {self.renderer_info}"
+                    f"monitors={self.monitor_count}; UI scale={self.ui_scale:.3f} ({self.ui_scale_source}); "
+                    f"{self.renderer_info}"
                 )
             except Exception as error:
                 if self.canvas is not None:
@@ -2017,7 +2069,8 @@ class RubberRingFollower:
                     f"OpenGL renderer unavailable; using Tk fallback. Reason: {error}. "
                     f"DPI={self.dpi_awareness}; virtual desktop="
                     f"({self.screen_left},{self.screen_top}) "
-                    f"{self.screen_width}x{self.screen_height}; monitors={self.monitor_count}"
+                    f"{self.screen_width}x{self.screen_height}; monitors={self.monitor_count}; "
+                    f"UI scale={self.ui_scale:.3f} ({self.ui_scale_source})"
                 )
                 if requested_renderer in {"opengl", "gpu"}:
                     raise OSError(
@@ -2086,6 +2139,24 @@ class RubberRingFollower:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.animate()
         self.root.mainloop()
+
+    def _ui(self, value: float) -> float:
+        """Scale a visual dimension while leaving cursor coordinates in pixels."""
+        return float(value) * self.ui_scale
+
+    def _ui_font(self, font: Any) -> Any:
+        """Scale a Tk-style font tuple for both GPU and Tk rendering backends."""
+        if isinstance(font, (tuple, list)) and len(font) >= 2:
+            family = font[0]
+            try:
+                size = max(1, int(round(float(font[1]) * self.ui_scale)))
+            except (TypeError, ValueError):
+                return font
+            return (family, size, *font[2:])
+        return font
+
+    def _ui_outline_offsets(self) -> tuple[tuple[float, float], ...]:
+        return self.scaled_outline_offsets
 
     @staticmethod
     def _requested_renderer() -> str:
@@ -2280,6 +2351,8 @@ class RubberRingFollower:
             renderer_runtime.update(
                 backend=self.renderer_name,
                 info=self.renderer_info,
+                ui_scale=self.ui_scale,
+                ui_scale_source=self.ui_scale_source,
                 fps=round(fps, 1),
                 frame_ms=round(frame_ms, 2),
                 render_ms=round(self._metrics_last_render_ms, 2),
@@ -2459,8 +2532,8 @@ class RubberRingFollower:
 
         for index, _character in enumerate(self.current_text):
             angle = index * (2.0 * math.pi / char_count)
-            x = center_x + RING_RADIUS * math.cos(angle)
-            y = center_y + RING_RADIUS * math.sin(angle)
+            x = center_x + self._ui(RING_RADIUS) * math.cos(angle)
+            y = center_y + self._ui(RING_RADIUS) * math.sin(angle)
             stiffness = STIFFNESS * (0.85 + 0.15 * math.sin(angle))
             positions.append((x, y, angle, stiffness))
 
@@ -2468,13 +2541,13 @@ class RubberRingFollower:
         shadow_ids_by_node: list[list[int]] = []
         for (x, y, _angle, _stiffness), character in zip(positions, self.current_text):
             shadow_ids = []
-            for offset_x, offset_y in OUTLINE_OFFSETS:
+            for offset_x, offset_y in self._ui_outline_offsets():
                 shadow_ids.append(
                     self.canvas.create_text(
                         x + offset_x,
                         y + offset_y,
                         text=character,
-                        font=OUTLINE_FONT,
+                        font=self._ui_font(OUTLINE_FONT),
                         fill=OUTLINE_COLOR,
                         state=item_state,
                     )
@@ -2487,7 +2560,7 @@ class RubberRingFollower:
                 x,
                 y,
                 text=character,
-                font=FONT,
+                font=self._ui_font(FONT),
                 fill=self.current_color,
                 state=item_state,
             )
@@ -2546,7 +2619,7 @@ class RubberRingFollower:
             self._last_horizontal_dust_visible = False
             return
 
-        spacing = 12.5
+        spacing = self._ui(12.5)
         start_x = -((len(text) - 1) * spacing) / 2.0
         state = "normal"
         for index, character in enumerate(text):
@@ -2555,12 +2628,12 @@ class RubberRingFollower:
             outline_ids = tuple(
                 self.canvas.create_text(
                     x + offset_x, y + offset_y, text=character,
-                    font=("Consolas", 14, "bold"), fill=OUTLINE_COLOR, state=state,
+                    font=self._ui_font(("Consolas", 14, "bold")), fill=OUTLINE_COLOR, state=state,
                 )
-                for offset_x, offset_y in OUTLINE_OFFSETS
+                for offset_x, offset_y in self._ui_outline_offsets()
             )
             foreground = self.canvas.create_text(
-                x, y, text=character, font=("Consolas", 14, "bold"),
+                x, y, text=character, font=self._ui_font(("Consolas", 14, "bold")),
                 fill=str(self.horizontal_config.get("color", "#FFFFFF")), state=state,
             )
             self.horizontal_nodes.append(
@@ -2574,8 +2647,8 @@ class RubberRingFollower:
 
         if text != self._last_horizontal_dust_text or not self._last_horizontal_dust_visible:
             mouse_x, mouse_y = self._get_cursor_position()
-            offset_x = float(self.horizontal_config.get("offset_x", 0))
-            offset_y = float(self.horizontal_config.get("offset_y", 70))
+            offset_x = self._ui(float(self.horizontal_config.get("offset_x", 0)))
+            offset_y = self._ui(float(self.horizontal_config.get("offset_y", 70)))
             dust_points = [
                 (mouse_x + offset_x + start_x + index * spacing, mouse_y + offset_y)
                 for index in range(len(text))
@@ -2601,7 +2674,7 @@ class RubberRingFollower:
 
         rows = self.pixel_map_config.get("rows", [])
         palette = self.pixel_map_config.get("palette", {})
-        pixel_size = int(self.pixel_map_config.get("pixel_size", 7))
+        pixel_size = max(1, int(round(self._ui(int(self.pixel_map_config.get("pixel_size", 7))))))
         if not isinstance(rows, list) or not isinstance(palette, dict):
             return
 
@@ -2617,7 +2690,7 @@ class RubberRingFollower:
                 canvas_id = self.canvas.create_rectangle(
                     x - pixel_size / 2.0, y - pixel_size / 2.0,
                     x + pixel_size / 2.0, y + pixel_size / 2.0,
-                    fill=color, outline="#101010", width=1,
+                    fill=color, outline="#101010", width=self._ui(1),
                 )
                 self.pixel_nodes.append(
                     PixelNode(
@@ -2635,8 +2708,8 @@ class RubberRingFollower:
         )
         if signature != self._last_pixel_dust_signature or not self._last_pixel_dust_visible:
             mouse_x, mouse_y = self._get_cursor_position()
-            offset_x = float(self.pixel_map_config.get("offset_x", 76))
-            offset_y = float(self.pixel_map_config.get("offset_y", -18))
+            offset_x = self._ui(float(self.pixel_map_config.get("offset_x", 76)))
+            offset_y = self._ui(float(self.pixel_map_config.get("offset_y", -18)))
             dust_points = [
                 (
                     mouse_x + offset_x + node.column * pixel_size + pixel_size / 2.0,
@@ -2657,14 +2730,14 @@ class RubberRingFollower:
     def _step_horizontal_text(self, mouse_x: float, mouse_y: float) -> float:
         if not self.horizontal_nodes or not self.horizontal_config.get("visible", False):
             return 0.0
-        spacing = 12.5
-        offset_x = float(self.horizontal_config.get("offset_x", 0))
-        offset_y = float(self.horizontal_config.get("offset_y", 70))
+        spacing = self._ui(12.5)
+        offset_x = self._ui(float(self.horizontal_config.get("offset_x", 0)))
+        offset_y = self._ui(float(self.horizontal_config.get("offset_y", 70)))
         start_x = mouse_x + offset_x - ((len(self.horizontal_nodes) - 1) * spacing) / 2.0
         energy = 0.0
         for node in self.horizontal_nodes:
             target_x = start_x + node.index * spacing
-            target_y = mouse_y + offset_y + math.sin(self.animation_phase * 1.15 + node.index * 0.42) * 1.8
+            target_y = mouse_y + offset_y + math.sin(self.animation_phase * 1.15 + node.index * 0.42) * self._ui(1.8)
             node.velocity_x = (node.velocity_x + (target_x - node.x) * 0.36) * 0.60
             node.velocity_y = (node.velocity_y + (target_y - node.y) * 0.36) * 0.60
             node.x += node.velocity_x
@@ -2672,7 +2745,7 @@ class RubberRingFollower:
             energy += abs(node.velocity_x) + abs(node.velocity_y)
             if abs(node.x - node.last_drawn_x) > 0.12 or abs(node.y - node.last_drawn_y) > 0.12:
                 for outline_index, canvas_id in enumerate(node.canvas_ids[:-1]):
-                    offset_x_shadow, offset_y_shadow = OUTLINE_OFFSETS[outline_index]
+                    offset_x_shadow, offset_y_shadow = self._ui_outline_offsets()[outline_index]
                     self.canvas.coords(canvas_id, node.x + offset_x_shadow, node.y + offset_y_shadow)
                 self.canvas.coords(node.canvas_ids[-1], node.x, node.y)
                 node.last_drawn_x, node.last_drawn_y = node.x, node.y
@@ -2681,9 +2754,9 @@ class RubberRingFollower:
     def _step_pixel_map(self, mouse_x: float, mouse_y: float) -> float:
         if not self.pixel_nodes or not self.pixel_map_config.get("visible", False):
             return 0.0
-        pixel_size = int(self.pixel_map_config.get("pixel_size", 7))
-        offset_x = float(self.pixel_map_config.get("offset_x", 76))
-        offset_y = float(self.pixel_map_config.get("offset_y", -18))
+        pixel_size = max(1, int(round(self._ui(int(self.pixel_map_config.get("pixel_size", 7))))))
+        offset_x = self._ui(float(self.pixel_map_config.get("offset_x", 76)))
+        offset_y = self._ui(float(self.pixel_map_config.get("offset_y", -18)))
         wobble = bool(self.pixel_map_config.get("wobble", True))
         amplitude = max(0.0, pixel_size * 0.24) if wobble else 0.0
         energy = 0.0
@@ -2716,7 +2789,7 @@ class RubberRingFollower:
         previous_message_ids = set(self.chat_message_ids)
         messages = _get_active_chat_messages()
         self.chat_message_ids = tuple(str(item.get("id", "")) for item in messages)
-        width = CHAT_BUBBLE_WIDTH
+        width = self._ui(CHAT_BUBBLE_WIDTH)
 
         for item in messages:
             username = str(item.get("username", "Viewer"))[:CHAT_MAX_USERNAME_LENGTH]
@@ -2725,29 +2798,29 @@ class RubberRingFollower:
             badges = "  ".join(str(value)[:12] for value in item.get("badges", []))
 
             background_id = self.canvas.create_rectangle(
-                0, 0, width, 54,
-                fill="#171421", outline="#55416F", width=1,
+                0, 0, width, self._ui(54),
+                fill="#171421", outline="#55416F", width=self._ui(1),
             )
             accent_id = self.canvas.create_rectangle(
-                5, 5, 9, 49, fill=color, outline="",
+                self._ui(5), self._ui(5), self._ui(9), self._ui(49), fill=color, outline="",
             )
             username_id = self.canvas.create_text(
-                16, 8, text=username, anchor="nw",
-                fill=color, font=("Segoe UI", 9, "bold"),
+                self._ui(16), self._ui(8), text=username, anchor="nw",
+                fill=color, font=self._ui_font(("Segoe UI", 9, "bold")),
             )
             badges_id = self.canvas.create_text(
-                width - 12, 8, text=badges, anchor="ne",
-                fill="#B8AFCB", font=("Segoe UI", 7, "bold"),
+                width - self._ui(12), self._ui(8), text=badges, anchor="ne",
+                fill="#B8AFCB", font=self._ui_font(("Segoe UI", 7, "bold")),
             )
             message_id = self.canvas.create_text(
-                16, 25, text=message, anchor="nw", width=width - 30,
-                fill="#F2EFF8", font=("Segoe UI", 9),
+                self._ui(16), self._ui(25), text=message, anchor="nw", width=width - self._ui(30),
+                fill="#F2EFF8", font=self._ui_font(("Segoe UI", 9)),
             )
             bounds = self.canvas.bbox(message_id)
             text_height = max(16, (bounds[3] - bounds[1]) if bounds else 16)
-            height = max(48, int(text_height + 34))
+            height = max(self._ui(48), int(text_height + self._ui(34)))
             self.canvas.coords(background_id, 0, 0, width, height)
-            self.canvas.coords(accent_id, 5, 5, 9, height - 5)
+            self.canvas.coords(accent_id, self._ui(5), self._ui(5), self._ui(9), height - self._ui(5))
             self.chat_bubbles.append(
                 ChatBubble(
                     canvas_ids=(background_id, accent_id, username_id, badges_id, message_id),
@@ -2763,21 +2836,23 @@ class RubberRingFollower:
         if new_indices and self.chat_bubbles:
             mouse_x, mouse_y = self._get_cursor_position()
             total_height = sum(bubble.height for bubble in self.chat_bubbles)
-            total_height += CHAT_BUBBLE_GAP * max(0, len(self.chat_bubbles) - 1)
-            gap = 24.0
-            left_limit, right_limit = 10, self.screen_width - 10
-            target_x = mouse_x - CHAT_BUBBLE_WIDTH - gap
+            total_height += self._ui(CHAT_BUBBLE_GAP) * max(0, len(self.chat_bubbles) - 1)
+            gap = self._ui(24.0)
+            edge = self._ui(10)
+            bubble_width = self._ui(CHAT_BUBBLE_WIDTH)
+            left_limit, right_limit = edge, self.screen_width - edge
+            target_x = mouse_x - bubble_width - gap
             if target_x < left_limit:
-                target_x = min(mouse_x + gap, right_limit - CHAT_BUBBLE_WIDTH)
-            target_x = max(left_limit, min(target_x, right_limit - CHAT_BUBBLE_WIDTH))
+                target_x = min(mouse_x + gap, right_limit - bubble_width)
+            target_x = max(left_limit, min(target_x, right_limit - bubble_width))
             target_y = mouse_y - total_height / 2.0
-            target_y = max(10.0, min(target_y, self.screen_height - 10.0 - total_height))
+            target_y = max(edge, min(target_y, self.screen_height - edge - total_height))
             y = target_y
             dust_points: list[tuple[float, float]] = []
             for index, bubble in enumerate(self.chat_bubbles):
                 if index in new_indices:
                     dust_points.append((target_x + bubble.width / 2.0, y + bubble.height / 2.0))
-                y += bubble.height + CHAT_BUBBLE_GAP
+                y += bubble.height + self._ui(CHAT_BUBBLE_GAP)
             newest_color = str(messages[new_indices[-1]].get("color", "#55B9FF"))
             self._spawn_gpu_dust(dust_points, newest_color, count=min(42, 16 + 8 * len(new_indices)), spread=7.0)
 
@@ -2791,21 +2866,23 @@ class RubberRingFollower:
             return 0.0
 
         total_height = sum(bubble.height for bubble in self.chat_bubbles)
-        total_height += CHAT_BUBBLE_GAP * max(0, len(self.chat_bubbles) - 1)
-        gap = 24.0
-        target_x = mouse_x - CHAT_BUBBLE_WIDTH - gap
+        total_height += self._ui(CHAT_BUBBLE_GAP) * max(0, len(self.chat_bubbles) - 1)
+        gap = self._ui(24.0)
+        edge = self._ui(10)
+        bubble_width = self._ui(CHAT_BUBBLE_WIDTH)
+        target_x = mouse_x - bubble_width - gap
         # Cursor coordinates are local to the virtual-screen canvas, so the
         # canvas bounds always start at (0, 0), even with negative monitor origins.
-        left_limit = 10
-        right_limit = self.screen_width - 10
+        left_limit = edge
+        right_limit = self.screen_width - edge
         if target_x < left_limit:
             # Keep bubbles visible when the cursor approaches the left edge.
-            target_x = min(mouse_x + gap, right_limit - CHAT_BUBBLE_WIDTH)
-        target_x = max(left_limit, min(target_x, right_limit - CHAT_BUBBLE_WIDTH))
+            target_x = min(mouse_x + gap, right_limit - bubble_width)
+        target_x = max(left_limit, min(target_x, right_limit - bubble_width))
 
         target_y = mouse_y - total_height / 2.0
-        top_limit = 10
-        bottom_limit = self.screen_height - 10
+        top_limit = edge
+        bottom_limit = self.screen_height - edge
         target_y = max(top_limit, min(target_y, bottom_limit - total_height))
 
         energy = 0.0
@@ -2820,11 +2897,12 @@ class RubberRingFollower:
             background_id, accent_id, username_id, badges_id, message_id = bubble.canvas_ids
             x_pos, y_pos = bubble.x, bubble.y
             self.canvas.coords(background_id, x_pos, y_pos, x_pos + bubble.width, y_pos + bubble.height)
-            self.canvas.coords(accent_id, x_pos + 5, y_pos + 5, x_pos + 9, y_pos + bubble.height - 5)
-            self.canvas.coords(username_id, x_pos + 16, y_pos + 8)
-            self.canvas.coords(badges_id, x_pos + bubble.width - 12, y_pos + 8)
-            self.canvas.coords(message_id, x_pos + 16, y_pos + 25)
-            y += bubble.height + CHAT_BUBBLE_GAP
+            self.canvas.coords(accent_id, x_pos + self._ui(5), y_pos + self._ui(5),
+                               x_pos + self._ui(9), y_pos + bubble.height - self._ui(5))
+            self.canvas.coords(username_id, x_pos + self._ui(16), y_pos + self._ui(8))
+            self.canvas.coords(badges_id, x_pos + bubble.width - self._ui(12), y_pos + self._ui(8))
+            self.canvas.coords(message_id, x_pos + self._ui(16), y_pos + self._ui(25))
+            y += bubble.height + self._ui(CHAT_BUBBLE_GAP)
         return energy
 
     def _rebuild_visualizer_grid(self, columns: int, rows: int, pixel_size: int) -> None:
@@ -2832,14 +2910,14 @@ class RubberRingFollower:
         for cell in self.visualizer_nodes:
             self.canvas.delete(cell.canvas_id)
         self.visualizer_nodes.clear()
-        pitch = pixel_size + 1
+        pitch = pixel_size + max(1, int(round(self.ui_scale)))
         for column in range(columns):
             for row in range(rows):
                 x = column * pitch
                 y = row * pitch
                 canvas_id = self.canvas.create_rectangle(
                     x, y, x + pixel_size, y + pixel_size,
-                    fill="#00FFAA", outline="#101010", width=1, state="hidden",
+                    fill="#00FFAA", outline="#101010", width=self._ui(1), state="hidden",
                 )
                 self.visualizer_nodes.append(
                     VisualizerCell(canvas_id, column, row, x, y, 0.0, y, False)
@@ -2862,7 +2940,7 @@ class RubberRingFollower:
             return
         columns = len(self.visualizer_levels)
         rows = int(config.get("rows", 12))
-        pixel_size = int(config.get("pixel_size", 5))
+        pixel_size = max(1, int(round(self._ui(int(config.get("pixel_size", 5))))))
         shape = (columns, rows, pixel_size)
         if self.visualizer_grid_shape != shape:
             self._rebuild_visualizer_grid(columns, rows, pixel_size)
@@ -2886,11 +2964,11 @@ class RubberRingFollower:
 
         if self.visualizer_visible and not was_visible:
             mouse_x, mouse_y = self._get_cursor_position()
-            pitch = pixel_size + 1
+            pitch = pixel_size + max(1, int(round(self.ui_scale)))
             total_width = columns * pitch
             total_height = rows * pitch
-            start_x = mouse_x + float(config.get("offset_x", 150)) - total_width / 2.0
-            start_y = mouse_y + float(config.get("offset_y", 90)) - total_height
+            start_x = mouse_x + self._ui(float(config.get("offset_x", 150))) - total_width / 2.0
+            start_y = mouse_y + self._ui(float(config.get("offset_y", 90))) - total_height
             dust_points = []
             for column, level in enumerate(self.visualizer_levels):
                 active_height = max(1, min(rows, int(math.ceil(max(0.0, level) * rows))))
@@ -2927,9 +3005,9 @@ class RubberRingFollower:
         columns, rows, pixel_size = self.visualizer_grid_shape or (0, 0, 5)
         if not columns or not rows:
             return 0.0
-        pitch = pixel_size + 1
-        offset_x = float(config.get("offset_x", 150))
-        offset_y = float(config.get("offset_y", 90))
+        pitch = pixel_size + max(1, int(round(self.ui_scale)))
+        offset_x = self._ui(float(config.get("offset_x", 150)))
+        offset_y = self._ui(float(config.get("offset_y", 90)))
         wobble = bool(config.get("wobble", True))
         total_width = columns * pitch
         total_height = rows * pitch
@@ -2968,38 +3046,40 @@ class RubberRingFollower:
 
         title = str(alert.get("title", "Reminder"))[:MAX_ALERT_TITLE_LENGTH]
         time_text = str(alert.get("time", datetime.now().strftime("%H:%M")))
-        width = min(390, max(280, self.screen_width - 40))
-        height = 112
-        left = max(20, self.screen_width - width - 28)
-        top = 28
+        width = min(self._ui(390), max(self._ui(280), self.screen_width - self._ui(40)))
+        height = self._ui(112)
+        left = max(self._ui(20), self.screen_width - width - self._ui(28))
+        top = self._ui(28)
         right = left + width
         bottom = top + height
 
         self.toast_items = [
             self.canvas.create_rectangle(
                 left, top, right, bottom,
-                fill="#101820", outline="#00FFAA", width=2,
+                fill="#101820", outline="#00FFAA", width=self._ui(2),
             ),
             self.canvas.create_rectangle(
-                left + 2, top + 2, left + 7, bottom - 2,
+                left + self._ui(2), top + self._ui(2), left + self._ui(7), bottom - self._ui(2),
                 fill="#00FFAA", outline="",
             ),
             self.canvas.create_text(
-                left + 22, top + 22,
+                left + self._ui(22), top + self._ui(22),
                 text=f"REMINDER  ·  {time_text}",
                 anchor="w", fill="#00FFAA",
-                font=("Segoe UI", 9, "bold"),
+                font=self._ui_font(("Segoe UI", 9, "bold")),
             ),
             self.canvas.create_text(
-                left + 22, top + 66,
+                left + self._ui(22), top + self._ui(66),
                 text=title,
-                anchor="w", width=width - 44,
-                fill="#FFFFFF", font=("Segoe UI", 17, "bold"),
+                anchor="w", width=width - self._ui(44),
+                fill="#FFFFFF", font=self._ui_font(("Segoe UI", 17, "bold")),
             ),
         ]
         self._spawn_gpu_dust(
-            [(left + 10, top + 12), (right - 10, top + 12),
-             (left + 10, bottom - 12), (right - 10, bottom - 12)],
+            [(left + self._ui(10), top + self._ui(12)),
+             (right - self._ui(10), top + self._ui(12)),
+             (left + self._ui(10), bottom - self._ui(12)),
+             (right - self._ui(10), bottom - self._ui(12))],
             "#00FFAA", count=28, spread=8.0,
         )
         sound_name = str(alert.get("sound", "soothing")).strip().lower()
@@ -3241,10 +3321,10 @@ class RubberRingFollower:
             sin_offset = math.sin(self.angle_offset)
             for node in self.nodes:
                 # Rotate cached base-angle vectors; avoid two trig calls per glyph.
-                target_x = mouse_x + RING_RADIUS * (
+                target_x = mouse_x + self._ui(RING_RADIUS) * (
                     node.cos_base_angle * cos_offset - node.sin_base_angle * sin_offset
                 )
-                target_y = mouse_y + RING_RADIUS * (
+                target_y = mouse_y + self._ui(RING_RADIUS) * (
                     node.sin_base_angle * cos_offset + node.cos_base_angle * sin_offset
                 )
                 velocity_x = (node.velocity_x + (target_x - node.x) * node.stiffness) * DAMPING
@@ -3257,7 +3337,7 @@ class RubberRingFollower:
 
                 if abs(node.x - node.last_drawn_x) > 0.15 or abs(node.y - node.last_drawn_y) > 0.15:
                     for outline_index, canvas_id in enumerate(node.canvas_ids[:-1]):
-                        offset_x, offset_y = OUTLINE_OFFSETS[outline_index]
+                        offset_x, offset_y = self._ui_outline_offsets()[outline_index]
                         self.canvas.coords(canvas_id, node.x + offset_x, node.y + offset_y)
                     self.canvas.coords(node.canvas_ids[-1], node.x, node.y)
                     node.last_drawn_x = node.x

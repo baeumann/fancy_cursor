@@ -59,6 +59,7 @@ class PygletCanvas:
         *,
         screen_left: int = 0,
         screen_top: int = 0,
+        ui_scale: float = 1.0,
         caption: str = "Rubber Ring Follower GPU Overlay",
         on_close: Callable[[], None] | None = None,
     ) -> None:
@@ -84,6 +85,7 @@ class PygletCanvas:
         self._label_type = Label
         self.width = int(width)
         self.height = int(height)
+        self.ui_scale = max(0.75, min(2.0, float(ui_scale)))
         self.items: dict[int, _CanvasItem] = {}
         self._next_id = 1
         self._closed = False
@@ -143,6 +145,7 @@ class PygletCanvas:
             self._text_batch = Batch()
             self._particle_batch = Batch()
             self.renderer_info = self._read_renderer_info()
+            self.renderer_info += f" | UI scale={self.ui_scale:.3f}x"
             self.hwnd = self._find_window_handle(caption)
             window_geometry = "window handle unavailable"
             if self.hwnd:
@@ -348,14 +351,14 @@ class PygletCanvas:
         for _ in range(count):
             anchor_x, anchor_y = rng.choice(anchors)
             angle = rng.uniform(0.0, math.tau)
-            jitter = rng.uniform(0.5, max(0.5, float(spread)))
+            jitter = rng.uniform(0.5, max(0.5, float(spread))) * self.ui_scale
             x = anchor_x + math.cos(angle) * jitter
             y = anchor_y + math.sin(angle) * jitter
             particle_angle = angle + rng.uniform(-0.65, 0.65)
-            velocity = rng.uniform(float(speed[0]), float(speed[1]))
+            velocity = rng.uniform(float(speed[0]), float(speed[1])) * self.ui_scale
             lifetime_seconds = rng.uniform(float(lifetime[0]), float(lifetime[1]))
             opacity = rng.randint(115, 205)
-            radius = rng.uniform(0.7, 1.65)
+            radius = rng.uniform(0.7, 1.65) * self.ui_scale
 
             shape = self._shapes.Circle(
                 x,

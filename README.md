@@ -88,6 +88,34 @@ If the overlay still has a gap, include that output when reporting the issue.
 Restart Rubber Ring after changing monitor arrangement or Windows display
 scaling so it can recreate the virtual-screen surface with the new geometry.
 
+### High-resolution graphics scaling
+
+Overlay graphics now scale automatically using the primary display's effective
+DPI and resolution. A single scale is applied across the complete virtual
+desktop, so ring text and outlines, horizontal text, pixel maps, Twitch chat
+bubbles, reminder cards, audio spectrum cells and GPU dust retain a consistent
+appearance as the cursor moves between monitors. The default is slightly larger
+than the previous renderer on 1080p displays and grows for higher-resolution or
+higher-DPI displays.
+
+To override the automatic scale, set `RUBBER_RING_UI_SCALE` before launching:
+
+```powershell
+# Slightly smaller than the automatic value
+$env:RUBBER_RING_UI_SCALE = "1.05"
+
+# Larger overlay graphics
+$env:RUBBER_RING_UI_SCALE = "1.30"
+
+# Return to automatic scaling
+Remove-Item Env:RUBBER_RING_UI_SCALE -ErrorAction SilentlyContinue
+```
+
+The override accepts values from `0.75` to `2.0`. The selected scale and its
+source are available from `http://127.0.0.1:8765/renderer` as `ui_scale` and
+`ui_scale_source`. The same scale is deliberately used on all connected
+monitors instead of changing size while crossing display boundaries.
+
 Example response:
 
 ```json
