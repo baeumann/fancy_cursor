@@ -83,9 +83,9 @@ jobs:
       - name: Verify Tkinter
         run: python -c "import tkinter; print('Tk', tkinter.TkVersion)"
 
-      - name: Build Windows standalone distribution
+      - name: Build Windows one-file executable
         if: matrix.platform == 'windows'
-        run: python build_rubber_ring.py --main-only --standalone --version 1.0.0.0
+        run: python build_rubber_ring.py --main-only --onefile --version 1.0.0.0
 
       - name: Build macOS/Linux experimental artifact
         if: matrix.platform != 'windows'
@@ -97,14 +97,16 @@ jobs:
           mkdir -p package
           case "${{ matrix.platform }}" in
             windows)
-              archive="$(find dist/release -maxdepth 1 -type f -name '*.zip' -print -quit)"
-              test -n "$archive"
-              test -f "$archive.sha256"
-              # Fail the release if the ZIP does not expose the EXE at its root.
-              python -c "import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); names=z.namelist(); assert 'RubberRingFollower.exe' in names, 'RubberRingFollower.exe is missing from the ZIP root: ' + repr(names[:30])" "$archive"
-              cp "$archive" package/
-              cp "$archive.sha256" package/
-              echo "Packaged standalone Windows distribution: $archive"
+              exe="dist/RubberRingFollower.exe"
+              if [[ ! -s "$exe" ]]; then
+                echo "::error::Nuitka did not produce dist/RubberRingFollower.exe."
+                find dist -maxdepth 4 -type f -printf '%p (%s bytes)\n' || true
+                exit 1
+              fi
+              # Confirm this is a real Windows PE executable, not a support-file folder.
+              python -c "import pathlib,struct,sys; p=pathlib.Path(sys.argv[1]); data=p.read_bytes(); assert data[:2] == b'MZ', 'Missing DOS/PE header'; offset=struct.unpack_from('<I',data,0x3c)[0]; assert data[offset:offset+4] == b'PE\0\0', 'Invalid PE signature'; assert len(data) > 1024*1024, f'Unexpectedly small EXE: {len(data)} bytes'; print(f'Verified single Windows PE executable: {p} ({len(data):,} bytes)')" "$exe"
+              cp "$exe" "package/RubberRingFollower-windows-${{ runner.arch }}.exe"
+              python -c "import hashlib,pathlib; p=pathlib.Path('package/RubberRingFollower-windows-${{ runner.arch }}.exe'); d=hashlib.sha256(p.read_bytes()).hexdigest(); p.with_suffix(p.suffix+'.sha256').write_text(f'{d}  {p.name}\n', encoding='utf-8'); print('SHA-256:', d)"
               ;;
             macos)
               app_path="$(find dist -maxdepth 3 -type d -name '*.app' -print -quit)"

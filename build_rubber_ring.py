@@ -11,7 +11,7 @@ Usage (from the folder containing this file):
 The main app uses a batched Pyglet/OpenGL renderer when available and keeps
 its original Tk canvas as an automatic fallback.
 
-Optional: --onefile (opt-in), --standalone, --debug-console, --version 1.2.0.0
+Optional: --standalone (folder bundle), --debug-console, --version 1.2.0.0
 
 Nuitka builds for the OS on which it is running; it does not cross-compile.
 Use .github/workflows/build.yml to build Windows, macOS and Linux artifacts
@@ -236,7 +236,6 @@ def make_twitch_command(*, host: str, version: str) -> list[str]:
         "--assume-yes-for-downloads",
         "--remove-output",
     ]
-
     if host == "windows":
         # The add-on needs a visible terminal for first-run credential entry,
         # OAuth status, logs, and Ctrl+C shutdown.
@@ -572,7 +571,7 @@ def make_command(
     if standalone:
         mode = "standalone"
     elif host == "windows":
-        # Explicit --onefile opt-in. Windows defaults to standalone.
+        # Windows users expect one portable .exe.
         mode = "onefile"
     else:
         # macOS app bundle / Linux desktop entry.
@@ -600,6 +599,10 @@ def make_command(
         "--assume-yes-for-downloads",
         "--remove-output",
     ]
+    if standalone:
+        # Pin the standalone folder name so the packaging step can locate
+        # the executable and all bundled DLL/PYD dependencies deterministically.
+        command.append("--output-folder-name=RubberRingFollower.dist")
 
     if host == "windows":
         # Windows requires both fields whenever version information is included.
@@ -655,10 +658,19 @@ def make_command(
 def find_artifact(*, host: str, standalone: bool) -> Path | None:
     """Find the produced executable or app bundle across Nuitka output layouts."""
     if host == "windows":
-        candidates = [
-            DIST_DIR / f"{APP_NAME}.exe",
-            *DIST_DIR.rglob(f"{APP_NAME}.exe"),
-        ]
+        if standalone:
+            candidates = [
+                DIST_DIR / f"{APP_NAME}.dist" / f"{APP_NAME}.exe",
+                *sorted(
+                    DIST_DIR.rglob(f"{APP_NAME}.exe"),
+                    key=lambda item: (0 if item.parent.name.lower().endswith(".dist") else 1, len(item.parts)),
+                ),
+            ]
+        else:
+            candidates = [
+                DIST_DIR / f"{APP_NAME}.exe",
+                *DIST_DIR.rglob(f"{APP_NAME}.exe"),
+            ]
     elif host == "macos":
         candidates = [
             DIST_DIR / f"{PRODUCT_NAME}.app",
@@ -691,38 +703,84 @@ def find_artifact(*, host: str, standalone: bool) -> Path | None:
 
 
 def package_windows_standalone(artifact: Path, version: str) -> Path:
-    """Zip the complete Nuitka standalone directory and write its SHA-256."""
-    if platform.system().lower() != "windows":
+    """Create and verify a Windows ZIP containing the EXE and every Nuitka runtime file.
+
+    Nuitka standalone output is a <name>.dist directory. The executable must be
+    present in that directory alongside its .dll/.pyd dependencies. We explicitly
+    include the executable and verify the ZIP central directory before reporting
+    success, so dependency-only archives cannot be published.
+    """
+    if detect_host() != "windows":
         raise RuntimeError("Windows standalone packaging can only run on Windows.")
+    if not artifact.is_file() or artifact.suffix.lower() != ".exe":
+        raise RuntimeError(f"Expected a Windows executable, got: {artifact}")
 
     bundle_dir = artifact.parent
     if bundle_dir == DIST_DIR or not bundle_dir.is_dir():
         raise RuntimeError(
-            "Nuitka standalone output folder was not found. Expected the executable "
-            "inside a .dist directory."
+            "Nuitka standalone folder was not found. Expected RubberRingFollower.exe "
+            "inside the RubberRingFollower.dist directory."
         )
+
+    # For this build, make sure the output file is actually inside the .dist bundle.
+    if not bundle_dir.name.lower().endswith(".dist"):
+        raise RuntimeError(
+            f"Executable was found outside a Nuitka .dist folder: {artifact}. "
+            "Refusing to publish an incomplete runtime package."
+        )
+
+    exe_name = "RubberRingFollower.exe"
+    exe_path = bundle_dir / exe_name
+    if artifact.resolve() != exe_path.resolve():
+        raise RuntimeError(
+            f"Nuitka output name mismatch. Expected {exe_path}, found {artifact}."
+        )
+    if artifact.stat().st_size <= 0:
+        raise RuntimeError("RubberRingFollower.exe is empty; refusing to package it.")
 
     release_dir = DIST_DIR / "release"
     release_dir.mkdir(parents=True, exist_ok=True)
     archive_stem = f"RubberRingFollower-windows-{platform.machine().lower()}-v{version}"
     archive_path = release_dir / f"{archive_stem}.zip"
+    checksum_path = archive_path.with_suffix(archive_path.suffix + ".sha256")
+    archive_path.unlink(missing_ok=True)
+    checksum_path.unlink(missing_ok=True)
 
-    if archive_path.exists():
-        archive_path.unlink()
+    files = sorted(path for path in bundle_dir.rglob("*") if path.is_file())
+    relative_files = {path.relative_to(bundle_dir).as_posix() for path in files}
+    if exe_name not in relative_files:
+        raise RuntimeError(
+            "The Nuitka bundle contains runtime DLL/PYD files but no "
+            "RubberRingFollower.exe. Refusing to create a broken ZIP."
+        )
 
-    with ZipFile(archive_path, "w", ZIP_DEFLATED) as package:
-        for path in sorted(bundle_dir.rglob("*")):
-            if path.is_file():
-                package.write(path, path.relative_to(bundle_dir))
+    with ZipFile(archive_path, "w", compression=ZIP_DEFLATED, compresslevel=6) as zf:
+        for path in files:
+            zf.write(path, path.relative_to(bundle_dir).as_posix())
+
+    # Re-open the archive; verify CRCs and the exact executable entry.
+    with ZipFile(archive_path, "r") as zf:
+        names = set(zf.namelist())
+        bad_member = zf.testzip()
+        if bad_member:
+            archive_path.unlink(missing_ok=True)
+            raise RuntimeError(f"ZIP CRC validation failed for {bad_member}.")
+        if exe_name not in names:
+            archive_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                "Packaging validation failed: RubberRingFollower.exe is not at the ZIP root."
+            )
+        exe_info = zf.getinfo(exe_name)
+        if exe_info.file_size <= 0:
+            archive_path.unlink(missing_ok=True)
+            raise RuntimeError("The EXE entry in the ZIP is empty.")
 
     digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-    checksum_path = archive_path.with_suffix(archive_path.suffix + ".sha256")
-    checksum_path.write_text(
-        f"{digest}  {archive_path.name}\n",
-        encoding="utf-8",
-    )
-    print(f"Standalone package: {archive_path}")
-    print(f"SHA-256: {digest}")
+    checksum_path.write_text(f"{digest}  {archive_path.name}\n", encoding="utf-8")
+    print(f"[package] Windows standalone ZIP: {archive_path}")
+    print(f"[package] ZIP root contains {exe_name} ({exe_info.file_size:,} bytes)")
+    print(f"[package] Runtime support files: {len(files) - 1}")
+    print(f"[package] SHA-256: {digest}")
     return archive_path
 
 def build_main_application(
@@ -818,19 +876,21 @@ def build_main_application(
         )
         return 1
 
-    package_path = None
-    if host == "windows" and standalone:
-        try:
-            package_path = package_windows_standalone(artifact, version)
-        except (OSError, RuntimeError) as error:
-            print(f"\nERROR: Could not package Windows standalone build: {error}", file=sys.stderr)
-            return 1
+    checksum_path = None
+    if host == "windows" and not standalone:
+        # The default Windows release is one directly downloadable executable.
+        # Generate a checksum alongside it; no dependency ZIP is created.
+        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        checksum_path = artifact.with_suffix(artifact.suffix + ".sha256")
+        checksum_path.write_text(
+            f"{digest}  {artifact.name}\n", encoding="utf-8"
+        )
 
     print("\nMAIN APPLICATION BUILD SUCCESSFUL")
     print(f"Artifact: {artifact}")
-    if package_path is not None:
-        print(f"Download package: {package_path}")
-        print("Run RubberRingFollower.exe from the extracted RubberRingFollower folder; keep the other bundled files beside it.")
+    if checksum_path is not None:
+        print(f"SHA-256:  {checksum_path}")
+        print("Distribution: one self-contained EXE; no DLL/PYD folder or ZIP required.")
     print("When launched, the control panel is configured to open automatically.")
     print("Renderer: batched OpenGL (GPU where supported), with Tk fallback.")
     print("Set RUBBER_RING_RENDERER=tk to force the fallback renderer.")
@@ -879,12 +939,12 @@ def main() -> int:
     packaging_mode.add_argument(
         "--standalone",
         action="store_true",
-        help="Use a folder-based distribution for the main app (the Windows default).",
+        help="Use a folder-based distribution for the main app (optional; Windows default is a single EXE).",
     )
     packaging_mode.add_argument(
         "--onefile",
         action="store_true",
-        help="Opt in to a self-extracting one-file Windows executable. Not recommended for public downloads.",
+        help="Build one self-contained Windows EXE (the default on Windows).",
     )
     parser.add_argument(
         "--debug-console",
@@ -918,8 +978,6 @@ def main() -> int:
     if host not in {"windows", "macos", "linux"}:
         print(f"ERROR: Unsupported build host: {platform.system()}", file=sys.stderr)
         return 2
-    if args.onefile and host != "windows":
-        parser.error("--onefile is an opt-in Windows packaging mode only.")
 
     # No target selector means build all four. --all is an explicit alias.
     build_all = not (args.main_only or args.twitch_addon or args.audio_visualizer or args.twitch_chat)
@@ -932,17 +990,20 @@ def main() -> int:
 
     if selected_targets != ["main"] and (args.standalone or args.onefile or args.debug_console):
         if not build_all:
-            parser.error("--standalone and --debug-console apply only to the main application.")
+            parser.error("--standalone, --onefile and --debug-console apply only to the main application.")
         print(
             "[build] Note: --standalone/--onefile/--debug-console apply only to the main app; "
             "the companion executables keep their normal console settings.",
             flush=True,
         )
 
+    if args.onefile and host != "windows":
+        parser.error("--onefile is an opt-in Windows packaging mode only.")
+
     if "main" in selected_targets:
-        # Windows defaults to a non-self-extracting standalone folder. This
-        # avoids Nuitka one-file extraction, which can attract AV heuristics.
-        use_standalone = args.standalone or (host == "windows" and not args.onefile)
+        # Windows defaults to a single self-contained EXE. Folder-based standalone
+        # output is available only when explicitly requested with --standalone.
+        use_standalone = args.standalone
         result = build_main_application(
             host=host,
             standalone=use_standalone,
