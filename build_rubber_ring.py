@@ -4,6 +4,7 @@
 Usage (from the folder containing this file):
     python build_rubber_ring.py                 # build the desktop overlay
     python build_rubber_ring.py --twitch-addon   # build the Twitch connector
+    python build_rubber_ring.py --audio-visualizer  # build the audio visualizer
 
 Optional: --standalone, --debug-console, --version 1.2.0.0
 
@@ -37,13 +38,19 @@ TWITCH_APP_NAME = "RubberRingTwitchAddon"
 TWITCH_PRODUCT_NAME = "Rubber Ring Twitch Add-on"
 TWITCH_FILE_DESCRIPTION = "Twitch EventSub connector for Rubber Ring Follower"
 TWITCH_API_VERSION = "4.6.1"
-NUITKA_VERSION = "4.4.2"
+SOUNDCARD_VERSION = "0.4.6"
+NUMPY_VERSION = "2.5.5"
+NUITKA_VERSION = "4.4.4"
 DEFAULT_VERSION = "1.0.0.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
 SOURCE_FILE = SCRIPT_DIR / "rubber_ring_web.pyw"
 TWITCH_SOURCE_FILE = SCRIPT_DIR / "twitch_auth.py"
 DIST_DIR = SCRIPT_DIR / "dist"
 TWITCH_DIST_DIR = DIST_DIR / "twitch-addon"
+AUDIO_VISUALIZER_SOURCE_FILE = SCRIPT_DIR / "audio_visualizer.py"
+AUDIO_VISUALIZER_APP_NAME = "RubberRingAudioVisualizer"
+AUDIO_VISUALIZER_PRODUCT_NAME = "Rubber Ring Audio Visualizer"
+AUDIO_VISUALIZER_DIST_DIR = DIST_DIR / "audio-visualizer"
 
 
 def run(command: list[str], *, description: str) -> None:
@@ -110,7 +117,7 @@ def clean_previous_output() -> None:
     """Clean the main app output without deleting a previously built Twitch add-on."""
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     for child in DIST_DIR.iterdir():
-        if child.resolve() == TWITCH_DIST_DIR.resolve():
+        if child.resolve() in {TWITCH_DIST_DIR.resolve(), AUDIO_VISUALIZER_DIST_DIR.resolve()}:
             continue
         print(f"[build] Removing previous build output: {child}", flush=True)
         if child.is_dir():
@@ -267,6 +274,119 @@ def build_twitch_addon(*, host: str, version: str, skip_install: bool) -> int:
     return 0
 
 
+def ensure_audio_dependencies(*, skip_install: bool) -> None:
+    """Install pinned SoundCard and NumPy versions for repeatable builds."""
+    check = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from importlib.metadata import version; "
+            f"assert version('SoundCard') == '{SOUNDCARD_VERSION}' and "
+            f"version('numpy') == '{NUMPY_VERSION}'",
+        ],
+        cwd=SCRIPT_DIR,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if check.returncode == 0:
+        return
+    if skip_install:
+        raise SystemExit(
+            f"Audio dependencies are missing or mismatched. Install with: "
+            f'"{sys.executable}" -m pip install "soundcard=={SOUNDCARD_VERSION}" "numpy=={NUMPY_VERSION}"'
+        )
+    run(
+        [
+            sys.executable, "-m", "pip", "install", "--upgrade",
+            f"soundcard=={SOUNDCARD_VERSION}", f"numpy=={NUMPY_VERSION}",
+        ],
+        description=f"Installing SoundCard {SOUNDCARD_VERSION} and NumPy {NUMPY_VERSION}",
+    )
+
+
+def clean_audio_visualizer_output() -> None:
+    if AUDIO_VISUALIZER_DIST_DIR.exists():
+        print(f"[build] Removing previous {AUDIO_VISUALIZER_DIST_DIR}", flush=True)
+        shutil.rmtree(AUDIO_VISUALIZER_DIST_DIR)
+    AUDIO_VISUALIZER_DIST_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def make_audio_visualizer_command(*, host: str, version: str) -> list[str]:
+    """Create a console-enabled executable with native audio backends."""
+    output_name = AUDIO_VISUALIZER_APP_NAME + (".exe" if host == "windows" else ".bin")
+    command = [
+        sys.executable, "-m", "nuitka", "--mode=onefile",
+        "--output-dir=" + str(AUDIO_VISUALIZER_DIST_DIR),
+        "--output-filename=" + output_name,
+        "--product-name=" + AUDIO_VISUALIZER_PRODUCT_NAME,
+        "--file-description=Real-time system audio and microphone spectrum visualizer",
+        "--include-package=soundcard",
+        "--include-package-data=soundcard",
+        "--include-package=numpy",
+        "--include-package=cffi",
+        "--show-progress",
+        "--assume-yes-for-downloads",
+        "--remove-output",
+    ]
+    if host == "windows":
+        command.extend([
+            "--windows-console-mode=force",
+            "--product-version=" + version,
+            "--file-version=" + version,
+        ])
+    command.append(str(AUDIO_VISUALIZER_SOURCE_FILE))
+    return command
+
+
+def find_audio_visualizer_artifact(*, host: str) -> Path | None:
+    expected_name = AUDIO_VISUALIZER_APP_NAME + (".exe" if host == "windows" else ".bin")
+    expected = AUDIO_VISUALIZER_DIST_DIR / expected_name
+    if expected.is_file():
+        return expected
+    for candidate in AUDIO_VISUALIZER_DIST_DIR.rglob(expected_name):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def build_audio_visualizer(*, host: str, version: str, skip_install: bool) -> int:
+    if not AUDIO_VISUALIZER_SOURCE_FILE.is_file():
+        print(f"ERROR: Could not find {AUDIO_VISUALIZER_SOURCE_FILE.name} beside this builder.", file=sys.stderr)
+        return 2
+    print("=" * 68)
+    print(" Rubber Ring Follower - audio visualizer build")
+    print("=" * 68)
+    print(f"Host:    {platform.system()} ({sys.platform})")
+    print(f"Python:  {sys.executable}")
+    print(f"Source:  {AUDIO_VISUALIZER_SOURCE_FILE}")
+    print(f"Version: {version}")
+    print("Mode:    one-file executable (console enabled)")
+    try:
+        ensure_nuitka(skip_install=skip_install)
+        ensure_audio_dependencies(skip_install=skip_install)
+        clean_audio_visualizer_output()
+        run(
+            make_audio_visualizer_command(host=host, version=version),
+            description=f"Compiling audio visualizer for {platform.system()}",
+        )
+    except subprocess.CalledProcessError as error:
+        print(f"\nERROR: Audio visualizer build failed with exit code {error.returncode}.", file=sys.stderr)
+        return error.returncode or 1
+    except (OSError, RuntimeError) as error:
+        print(f"\nERROR: {error}", file=sys.stderr)
+        return 1
+
+    artifact = find_audio_visualizer_artifact(host=host)
+    if artifact is None:
+        print(f"ERROR: Audio visualizer executable was not found inside {AUDIO_VISUALIZER_DIST_DIR}.", file=sys.stderr)
+        return 1
+    print("\nAUDIO VISUALIZER BUILD SUCCESSFUL")
+    print(f"Artifact: {artifact}")
+    print("Run with --list-devices to inspect capture devices; --demo tests the overlay without audio.")
+    return 0
+
+
 def make_command(
     *,
     host: str,
@@ -405,6 +525,11 @@ def main() -> int:
         help="Build twitch_auth.py as a separate one-file console executable.",
     )
     parser.add_argument(
+        "--audio-visualizer",
+        action="store_true",
+        help="Build audio_visualizer.py as a separate one-file console executable.",
+    )
+    parser.add_argument(
         "--standalone",
         action="store_true",
         help="Create a folder-based distribution instead of a one-file build (main app only).",
@@ -443,10 +568,18 @@ def main() -> int:
         print(f"ERROR: Unsupported build host: {platform.system()}", file=sys.stderr)
         return 2
 
-    if args.twitch_addon:
-        if args.standalone:
-            parser.error("--standalone applies only to the main desktop application.")
-        return build_twitch_addon(
+    if args.twitch_addon and args.audio_visualizer:
+        parser.error("Choose only one add-on target per build command.")
+    if args.twitch_addon or args.audio_visualizer:
+        if args.standalone or args.debug_console:
+            parser.error("--standalone and --debug-console apply only to the main desktop application.")
+        if args.twitch_addon:
+            return build_twitch_addon(
+                host=host,
+                version=args.version,
+                skip_install=args.skip_install,
+            )
+        return build_audio_visualizer(
             host=host,
             version=args.version,
             skip_install=args.skip_install,

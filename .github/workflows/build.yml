@@ -1,4 +1,4 @@
-name: Build and Release Rubber Ring Follower + Twitch Add-on
+name: Build and Release Rubber Ring Follower + Add-ons
 
 on:
   push:
@@ -48,9 +48,9 @@ jobs:
           path: |
             ${{ runner.temp }}/nuitka-cache
             ${{ runner.temp }}/ccache
-          key: nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.2-main-${{ github.sha }}
+          key: nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.4-main-${{ github.sha }}
           restore-keys: |
-            nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.2-main-
+            nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.4-main-
 
       - name: Restore pip download cache
         uses: actions/cache@v6
@@ -159,9 +159,9 @@ jobs:
           path: |
             ${{ runner.temp }}/nuitka-cache
             ${{ runner.temp }}/ccache
-          key: nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.2-twitch-${{ github.sha }}
+          key: nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.4-twitch-${{ github.sha }}
           restore-keys: |
-            nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.2-twitch-
+            nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.4-twitch-
 
       - name: Restore pip download cache
         uses: actions/cache@v6
@@ -226,9 +226,111 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-audio-visualizer:
+    name: Audio visualizer - ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: windows
+            label: Windows x64
+            artifact: RubberRingAudioVisualizer-windows
+          - runner: macos-latest
+            platform: macos
+            label: macOS (microphone / virtual-input capture)
+            artifact: RubberRingAudioVisualizer-macos
+          - runner: ubuntu-24.04
+            platform: linux
+            label: Linux x64 (PulseAudio/PipeWire monitor capture)
+            artifact: RubberRingAudioVisualizer-linux
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Restore Nuitka compilation cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/nuitka-cache
+            ${{ runner.temp }}/ccache
+          key: nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.4-audio-${{ github.sha }}
+          restore-keys: |
+            nuitka-${{ runner.os }}-${{ runner.arch }}-py312-4.4.4-audio-
+
+      - name: Restore pip download cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/pip-cache
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py312-audio-${{ github.sha }}
+          restore-keys: |
+            pip-${{ runner.os }}-${{ runner.arch }}-py312-audio-
+
+      - name: Configure build cache directories
+        shell: bash
+        run: |
+          echo "NUITKA_CACHE_DIR=$RUNNER_TEMP/nuitka-cache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          echo "PIP_CACHE_DIR=$RUNNER_TEMP/pip-cache" >> "$GITHUB_ENV"
+
+      - name: Install Linux audio and compiler dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential patchelf ccache libpulse0 libpulse-dev
+          ccache -M 500M
+
+      - name: Install macOS compiler cache
+        if: matrix.platform == 'macos'
+        run: |
+          brew install ccache
+          ccache -M 500M
+
+      - name: Build audio visualizer executable
+        run: python build_rubber_ring.py --audio-visualizer --version 1.0.0.0
+
+      - name: Package audio visualizer for download and release
+        shell: bash
+        run: |
+          mkdir -p package
+          case "${{ matrix.platform }}" in
+            windows)
+              test -f "dist/audio-visualizer/RubberRingAudioVisualizer.exe"
+              cp "dist/audio-visualizer/RubberRingAudioVisualizer.exe" \
+                "package/RubberRingAudioVisualizer-windows-${{ runner.arch }}.exe"
+              ;;
+            macos)
+              test -f "dist/audio-visualizer/RubberRingAudioVisualizer.bin"
+              ditto -c -k --sequesterRsrc --keepParent \
+                "dist/audio-visualizer/RubberRingAudioVisualizer.bin" \
+                "package/RubberRingAudioVisualizer-macos-${{ runner.arch }}.zip"
+              ;;
+            linux)
+              test -f "dist/audio-visualizer/RubberRingAudioVisualizer.bin"
+              tar -czf "package/RubberRingAudioVisualizer-linux-${{ runner.arch }}.tar.gz" \
+                -C dist/audio-visualizer RubberRingAudioVisualizer.bin
+              ;;
+          esac
+          ls -lah package
+
+      - name: Upload audio visualizer artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}-${{ runner.arch }}
+          path: package/
+          if-no-files-found: error
+          retention-days: 14
+
   publish-release:
     name: Publish GitHub Release with binaries
-    needs: [build, build-twitch-addon]
+    needs: [build, build-twitch-addon, build-audio-visualizer]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

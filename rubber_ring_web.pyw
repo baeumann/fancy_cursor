@@ -20,6 +20,7 @@ import queue
 import re
 import struct
 import threading
+import time
 import tkinter as tk
 import wave
 from io import BytesIO
@@ -151,6 +152,24 @@ DEFAULT_PIXEL_MAP_STATE: dict[str, object] = {
 _visual_state_lock = threading.RLock()
 horizontal_state = copy.deepcopy(DEFAULT_HORIZONTAL_STATE)
 pixel_map_state = copy.deepcopy(DEFAULT_PIXEL_MAP_STATE)
+
+# Audio visualizer frames are deliberately coalesced into a one-item queue.
+# If capture runs faster than Tk can paint, only the newest frame is retained.
+DEFAULT_VISUALIZER_STATE: dict[str, object] = {
+    "levels": [],
+    "rows": 12,
+    "pixel_size": 5,
+    "color": "#00FFAA",
+    "accent_color": "#37BFFF",
+    "peak_color": "#FF4BC8",
+    "visible": False,
+    "offset_x": 150,
+    "offset_y": 90,
+    "wobble": True,
+}
+_visualizer_state_lock = threading.RLock()
+visualizer_state = copy.deepcopy(DEFAULT_VISUALIZER_STATE)
+visualizer_frame_queue: queue.Queue[dict[str, object]] = queue.Queue(maxsize=1)
 
 
 # ---------------------------------------------------------------------------
@@ -1205,9 +1224,100 @@ def normalize_pixel_map_payload(payload: object, current: dict[str, object]) -> 
     return result
 
 
+def normalize_visualizer_payload(
+    payload: object,
+    current: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Validate one compact audio-visualizer frame/configuration."""
+    if not isinstance(payload, dict):
+        raise ValueError("The visualizer request body must be a JSON object.")
+
+    result = copy.deepcopy(current or DEFAULT_VISUALIZER_STATE)
+    if payload.get("clear") is True:
+        result["levels"] = []
+        result["visible"] = False
+        return result
+
+    if "levels" in payload:
+        raw_levels = payload["levels"]
+        if not isinstance(raw_levels, list) or not 1 <= len(raw_levels) <= 32:
+            if raw_levels == [] and payload.get("visible") is False:
+                result["levels"] = []
+            else:
+                raise ValueError("levels must contain between 1 and 32 numeric values.")
+        else:
+            levels: list[float] = []
+            for index, value in enumerate(raw_levels):
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f"levels[{index}] must be a number between 0 and 1.")
+                level = float(value)
+                if not math.isfinite(level) or not 0.0 <= level <= 1.0:
+                    raise ValueError(f"levels[{index}] must be between 0 and 1.")
+                levels.append(level)
+            result["levels"] = levels
+
+    if "rows" in payload:
+        rows = _parse_offset(payload["rows"], "rows", 12)
+        if not 4 <= rows <= 16:
+            raise ValueError("rows must be between 4 and 16.")
+        result["rows"] = rows
+
+    if "pixel_size" in payload:
+        pixel_size = _parse_offset(payload["pixel_size"], "pixel_size", 5)
+        if not 2 <= pixel_size <= 12:
+            raise ValueError("pixel_size must be between 2 and 12.")
+        result["pixel_size"] = pixel_size
+
+    for key in ("color", "accent_color", "peak_color"):
+        if key in payload:
+            result[key] = normalize_color(payload[key])
+
+    for key, default in (("offset_x", 150), ("offset_y", 90)):
+        if key in payload:
+            result[key] = _parse_offset(payload[key], key, default)
+
+    if "wobble" in payload:
+        result["wobble"] = _parse_bool(payload["wobble"], "wobble")
+    if "visible" in payload:
+        result["visible"] = _parse_bool(payload["visible"], "visible")
+    elif "levels" in payload:
+        result["visible"] = True
+
+    if not any(key in payload for key in {
+        "levels", "rows", "pixel_size", "color", "accent_color", "peak_color",
+        "offset_x", "offset_y", "wobble", "visible", "clear",
+    }):
+        raise ValueError("Provide levels or visualizer display settings.")
+    return result
+
+
+def queue_visualizer_frame(payload: object) -> dict[str, object]:
+    """Store the latest frame and discard older unpainted frames."""
+    with _visualizer_state_lock:
+        updated = normalize_visualizer_payload(payload, visualizer_state)
+        visualizer_state.clear()
+        visualizer_state.update(copy.deepcopy(updated))
+
+        frame = copy.deepcopy(updated)
+        try:
+            visualizer_frame_queue.put_nowait(frame)
+        except queue.Full:
+            try:
+                visualizer_frame_queue.get_nowait()
+            except queue.Empty:
+                pass
+            visualizer_frame_queue.put_nowait(frame)
+    return {"queued": True, "columns": len(updated.get("levels", [])), "visible": bool(updated.get("visible"))}
+
+
 def _get_visual_state(state: dict[str, object]) -> dict[str, object]:
     with _visual_state_lock:
         return copy.deepcopy(state)
+
+
+def _get_visualizer_state() -> dict[str, object]:
+    with _visualizer_state_lock:
+        return copy.deepcopy(visualizer_state)
 
 
 def _set_visual_state(state: dict[str, object], payload: object, normalizer) -> dict[str, object]:
@@ -1380,6 +1490,10 @@ class RingAPIHandler(BaseHTTPRequestHandler):
         if path == "/pixel-map":
             self._send_json(200, _get_visual_state(pixel_map_state))
             return
+        if path == "/visualizer":
+            with _visualizer_state_lock:
+                self._send_json(200, copy.deepcopy(visualizer_state))
+            return
         if path == "/update":
             params = parse_qs(parsed.query, keep_blank_values=True)
             payload = {key: values[0] for key, values in params.items() if values}
@@ -1447,6 +1561,20 @@ class RingAPIHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"pixel_map": updated, "queued": True})
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
                 self._send_json(400, {"error": str(error)})
+            return
+
+        if path == "/visualizer/frame":
+            try:
+                payload = self._read_json()
+                result = queue_visualizer_frame(payload)
+                self._send_json(202, result)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+                self._send_json(400, {"error": str(error)})
+            return
+
+        if path == "/visualizer/stop":
+            result = queue_visualizer_frame({"visible": False, "levels": []})
+            self._send_json(202, result)
             return
 
         if path == "/sound":
@@ -1553,6 +1681,18 @@ class PixelNode:
     last_drawn_y: float
 
 
+@dataclass
+class VisualizerCell:
+    canvas_id: int
+    column: int
+    row: int
+    x: float
+    y: float
+    velocity_y: float = 0.0
+    last_drawn_y: float = 0.0
+    active: bool = False
+
+
 # ---------------------------------------------------------------------------
 # Cursor-following overlay
 # ---------------------------------------------------------------------------
@@ -1609,6 +1749,12 @@ class RubberRingFollower:
         self.horizontal_nodes: list[HorizontalTextNode] = []
         self.pixel_map_config = _get_visual_state(pixel_map_state)
         self.pixel_nodes: list[PixelNode] = []
+        self.visualizer_config = _get_visualizer_state()
+        self.visualizer_nodes: list[VisualizerCell] = []
+        self.visualizer_levels: list[float] = []
+        self.visualizer_visible = False
+        self.visualizer_last_frame_at = 0.0
+        self.visualizer_grid_shape: tuple[int, int, int] | None = None
         self.animation_phase = 0.0
         self.http_server: RingHTTPServer | None = None
         self.server_thread: threading.Thread | None = None
@@ -2028,6 +2174,124 @@ class RubberRingFollower:
                 node.last_drawn_x, node.last_drawn_y = node.x, node.y
         return energy
 
+    def _rebuild_visualizer_grid(self, columns: int, rows: int, pixel_size: int) -> None:
+        """Create the spectrum cells once; subsequent audio frames only update them."""
+        for cell in self.visualizer_nodes:
+            self.canvas.delete(cell.canvas_id)
+        self.visualizer_nodes.clear()
+        pitch = pixel_size + 1
+        for column in range(columns):
+            for row in range(rows):
+                x = column * pitch
+                y = row * pitch
+                canvas_id = self.canvas.create_rectangle(
+                    x, y, x + pixel_size, y + pixel_size,
+                    fill="#00FFAA", outline="#101010", width=1, state="hidden",
+                )
+                self.visualizer_nodes.append(
+                    VisualizerCell(canvas_id, column, row, x, y, 0.0, y, False)
+                )
+        self.visualizer_grid_shape = (columns, rows, pixel_size)
+        self._flush_overlay_paint()
+
+    def _apply_visualizer_frame(self, config: dict[str, object]) -> None:
+        self.visualizer_config = copy.deepcopy(config)
+        levels = config.get("levels", [])
+        self.visualizer_levels = [float(value) for value in levels] if isinstance(levels, list) else []
+        if not self.visualizer_levels:
+            self.visualizer_visible = False
+            self.visualizer_last_frame_at = time.monotonic()
+            for cell in self.visualizer_nodes:
+                if cell.active:
+                    self.canvas.itemconfigure(cell.canvas_id, state="hidden")
+                    cell.active = False
+            return
+        columns = len(self.visualizer_levels)
+        rows = int(config.get("rows", 12))
+        pixel_size = int(config.get("pixel_size", 5))
+        shape = (columns, rows, pixel_size)
+        if self.visualizer_grid_shape != shape:
+            self._rebuild_visualizer_grid(columns, rows, pixel_size)
+
+        self.visualizer_visible = bool(config.get("visible", False)) and bool(self.visualizer_levels)
+        self.visualizer_last_frame_at = time.monotonic()
+        base_color = str(config.get("color", "#00FFAA"))
+        accent_color = str(config.get("accent_color", "#37BFFF"))
+        peak_color = str(config.get("peak_color", "#FF4BC8"))
+        for cell in self.visualizer_nodes:
+            level = self.visualizer_levels[cell.column] if cell.column < len(self.visualizer_levels) else 0.0
+            height = 0 if level < 0.015 else max(1, min(rows, int(math.ceil(level * rows))))
+            active = self.visualizer_visible and cell.row >= rows - height
+            if active != cell.active:
+                self.canvas.itemconfigure(cell.canvas_id, state="normal" if active else "hidden")
+                cell.active = active
+            if active:
+                row_ratio = cell.row / max(1, rows - 1)
+                color = peak_color if row_ratio < 0.25 else accent_color if row_ratio < 0.58 else base_color
+                self.canvas.itemconfigure(cell.canvas_id, fill=color)
+
+    def _process_visualizer_queue(self) -> bool:
+        """Apply only the newest pending audio frame on the Tk thread."""
+        latest: dict[str, object] | None = None
+        while True:
+            try:
+                latest = visualizer_frame_queue.get_nowait()
+            except queue.Empty:
+                break
+        if latest is None:
+            return False
+        self._apply_visualizer_frame(latest)
+        return True
+
+    def _step_audio_visualizer(self, mouse_x: float, mouse_y: float) -> float:
+        if not self.visualizer_visible:
+            return 0.0
+        if time.monotonic() - self.visualizer_last_frame_at > 2.0:
+            self.visualizer_visible = False
+            for cell in self.visualizer_nodes:
+                if cell.active:
+                    self.canvas.itemconfigure(cell.canvas_id, state="hidden")
+                    cell.active = False
+            return 0.0
+
+        config = self.visualizer_config
+        columns, rows, pixel_size = self.visualizer_grid_shape or (0, 0, 5)
+        if not columns or not rows:
+            return 0.0
+        pitch = pixel_size + 1
+        offset_x = float(config.get("offset_x", 150))
+        offset_y = float(config.get("offset_y", 90))
+        wobble = bool(config.get("wobble", True))
+        total_width = columns * pitch
+        total_height = rows * pitch
+        start_x = mouse_x + offset_x - total_width / 2.0
+        start_y = mouse_y + offset_y - total_height
+        energy = 0.0
+        amplitude = min(1.4, pixel_size * 0.22) if wobble else 0.0
+        for cell in self.visualizer_nodes:
+            if not cell.active:
+                continue
+            target_x = start_x + cell.column * pitch
+            target_y = start_y + cell.row * pitch
+            if amplitude:
+                target_y += math.sin(
+                    self.animation_phase * 1.1 + cell.column * 0.37 + cell.row * 0.21
+                ) * amplitude
+            velocity = (cell.velocity_y + (target_y - cell.y) * 0.38) * 0.62
+            cell.y += velocity
+            cell.velocity_y = velocity
+            energy += abs(velocity)
+            if abs(cell.x - target_x) > 0.1 or abs(cell.y - cell.last_drawn_y) > 0.1:
+                self.canvas.coords(
+                    cell.canvas_id,
+                    target_x, cell.y,
+                    target_x + pixel_size, cell.y + pixel_size,
+                )
+                cell.x = target_x
+                cell.last_drawn_y = cell.y
+        return energy
+
+
     def _show_alert_toast(self, alert: dict[str, object]) -> None:
         """Show a high-contrast reminder card at the top-right of the screen."""
         self._clear_alert_toast()
@@ -2196,13 +2460,15 @@ class RubberRingFollower:
             return
 
         updated = self._process_api_queue()
+        updated = self._process_visualizer_queue() or updated
         if self.is_closing:
             return
 
         ring_active = self.visible and bool(self.nodes)
         horizontal_active = bool(self.horizontal_config.get("visible", False)) and bool(self.horizontal_nodes)
         pixel_map_active = bool(self.pixel_map_config.get("visible", False)) and bool(self.pixel_nodes)
-        if not (ring_active or horizontal_active or pixel_map_active):
+        visualizer_active = self.visualizer_visible and bool(self.visualizer_nodes)
+        if not (ring_active or horizontal_active or pixel_map_active or visualizer_active):
             self.root.after(100, self.animate)
             return
 
@@ -2240,6 +2506,7 @@ class RubberRingFollower:
 
         total_energy += self._step_horizontal_text(mouse_x, mouse_y)
         total_energy += self._step_pixel_map(mouse_x, mouse_y)
+        total_energy += self._step_audio_visualizer(mouse_x, mouse_y)
 
         delay_ms = 24 if total_energy < 0.05 and not updated else 16
         self.root.after(delay_ms, self.animate)
@@ -2262,6 +2529,12 @@ class RubberRingFollower:
                 _overlay_alert_timer.cancel()
                 _overlay_alert_timer = None
         self._clear_alert_toast()
+        self.visualizer_visible = False
+        for cell in self.visualizer_nodes:
+            try:
+                self.canvas.itemconfigure(cell.canvas_id, state="hidden")
+            except tk.TclError:
+                pass
         if self.http_server is not None:
             self.http_server.shutdown()
             self.http_server.server_close()

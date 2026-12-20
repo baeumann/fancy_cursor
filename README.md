@@ -1,138 +1,183 @@
 # Rubber Ring Follower
 
-Rubber Ring Follower is a small Windows overlay that puts animated text around your mouse cursor. It started as a visual cursor effect and now has a few extra tools built around it: a browser-based control panel, reminders, notification sounds, a pixel-art layer, and a local API.
+A small Windows cursor overlay with a browser control panel, reminders, sound effects and a local API. Two optional companion programs connect Twitch events and live audio to the overlay.
 
-There is also an optional Twitch companion. It listens for stream events and shows alerts on the overlay when someone follows, subscribes, cheers, raids, or redeems channel points.
+## Downloads
 
-## What it does
+Get the latest builds from the [Releases page](https://github.com/baeumann/fancy_cursor/releases):
 
-- **Cursor ring:** Text follows the cursor in a springy, rotating ring. You can change the text and its colour.
-- **Extra text:** Show a separate horizontal message near the cursor.
-- **Pixel art:** Display small pixel sprites with a wobble animation.
-- **Reminders:** Set one-off, daily, or weekday reminders for things like breaks, food, or laundry.
-- **Sounds:** Use built-in notification tones or send a short custom sound matrix through the API.
-- **Browser controls:** Change the overlay and manage reminders from a local page. It opens automatically when the app starts.
-- **Local API:** Other scripts and tools can control the overlay over HTTP.
+- **RubberRingFollower** — the desktop overlay and browser control panel.
+- **RubberRingTwitchAddon** — Twitch EventSub notifications.
+- **RubberRingAudioVisualizer** — live audio spectrum display.
 
-## Download and run
+Start Rubber Ring Follower first. Its control panel opens automatically at `http://127.0.0.1:8765`.
 
-The Windows desktop app is the supported build. Open the [Releases page](https://github.com/baeumann/fancy_cursor/releases) and download the latest `RubberRingFollower` Windows executable. If you want Twitch alerts, download the `RubberRingTwitchAddon` executable too.
+The overlay can be closed from the browser panel, from its Windows taskbar entry, or with **Ctrl + Alt + F12**.
 
-Start Rubber Ring Follower first. It opens the control panel in your browser at:
+## What the overlay includes
 
-`http://127.0.0.1:8765`
+- Animated text around the mouse cursor, with a readable dark outline.
+- A separate horizontal text layer.
+- A wobbling pixel-art layer.
+- Daily, weekday and one-time reminders.
+- Built-in notification sounds and custom sound matrices.
+- A local HTTP API for scripts and companion tools.
 
-Keep the app running while you use the control panel, reminders, API, or Twitch alerts.
+## Twitch add-on
 
-To close the overlay, use **Quit overlay** in the control panel, close it from the Windows taskbar, or press **Ctrl + Alt + F12**.
+The Twitch companion listens for follows, subscriptions, cheers, raids and channel point redemptions. It sends each event to the overlay as one combined `/overlay` request, including the text, sprite, sound and display duration.
+
+On first start, it asks for a Twitch Client ID, Client Secret and channel login, then opens the browser for authorization. Set the OAuth redirect URL in the [Twitch Developer Console](https://dev.twitch.tv/console/apps) to:
+
+`http://localhost:17563`
+
+Run `RubberRingTwitchAddon.exe` from a terminal or use these options:
+
+```powershell
+RubberRingTwitchAddon.exe --check-api
+RubberRingTwitchAddon.exe --test-alert
+```
+
+The first command checks the local API. The second sends a sample notification without connecting to Twitch. Close the console or press **Ctrl + C** to stop the listener.
+
+Twitch settings and OAuth tokens are stored in the user's application-data folder, not in this repository. On Windows, the Client Secret and token data are encrypted with DPAPI for the current Windows user. Never commit credentials or token files to GitHub. If a Client Secret has been exposed, revoke it and create a new one in the Twitch Developer Console.
+
+## Audio visualizer
+
+The audio companion captures the system output mix where the OS audio backend provides a loopback/monitor input, calculates a 24-band FFT spectrum and sends only the level values to Rubber Ring. It does not record or save audio.
+
+Start Rubber Ring Follower first, then run:
+
+```powershell
+RubberRingAudioVisualizer.exe
+```
+
+By default, it uses system audio. Useful options:
+
+```powershell
+# List detected audio devices
+RubberRingAudioVisualizer.exe --list-devices
+
+# Capture a microphone or other input
+RubberRingAudioVisualizer.exe --source microphone
+
+# Choose a particular input/loopback device
+RubberRingAudioVisualizer.exe --source system --device "Speakers (Realtek)"
+
+# Test the overlay without capturing audio
+RubberRingAudioVisualizer.exe --demo
+
+# Adjust sensitivity and update rate
+RubberRingAudioVisualizer.exe --sensitivity 4.5 --fps 24
+```
+
+Press **Ctrl + C** to stop. The visualizer sends a stop request when it exits and the overlay also hides stale visualizer frames automatically if the companion closes unexpectedly.
+
+### Audio capture by platform
+
+- **Windows:** system playback is captured through WASAPI loopback. Microphone/input mode is also available.
+- **Linux:** system playback requires an available PulseAudio or PipeWire monitor source. Microphone/input mode is available as well. Some distributions may need the PulseAudio client library installed.
+- **macOS:** the included SoundCard backend does not capture system output directly. Microphone mode works; for system audio, route output to a virtual input such as BlackHole and select it with `--source microphone --device "BlackHole 2ch"`.
+
+System loopback is the mixed output from the selected device; it is not per-application capture. The main Rubber Ring cursor overlay is currently supported on Windows. The macOS/Linux desktop overlay builds remain experimental, so the complete companion-to-overlay setup is intended for Windows at this stage.
 
 ## Run from source
 
-For development, use Windows 10 or 11 with Python 3.10 or newer. Tkinter is included with the standard Python installer on Windows.
-
-Start the main app from PowerShell in the project folder:
+Use Python 3.12 on Windows. Start the main application:
 
 ```powershell
 py rubber_ring_web.pyw
 ```
 
-The browser control panel should open automatically. The local API listens on `127.0.0.1`, port `8765`.
-
-## Twitch alerts
-
-The Twitch listener runs as a separate program. Start Rubber Ring Follower before starting the Twitch add-on. Each Twitch event is now sent as one combined `/overlay` request; the desktop app owns the timeout and makes sure an older alert cannot clear a newer one.
-
-1. Create an application in the [Twitch Developer Console](https://dev.twitch.tv/console/apps).
-2. Set its OAuth redirect URL to `http://localhost:17563`.
-3. Run `RubberRingTwitchAddon` from the release, or run the Python source with `py twitch_auth.py`.
-4. On first launch, enter your Twitch Client ID, Client Secret, and channel login, then authorize the app in your browser.
-
-The listener saves its configuration and OAuth token in your user profile, not in the project folder. On Windows, the Client Secret and OAuth token contents are encrypted for your Windows user with DPAPI. On macOS/Linux, the files are restricted to the current user where the filesystem supports it. The temporary OAuth callback server listens on the local loopback interface only. On later launches the saved settings and token are reused.
-
-The included alerts cover:
-
-- New followers
-- New subscriptions
-- Cheers and Bits
-- Raids
-- Channel point redemptions
-- A connection notification when the listener starts
-
-Alerts clear automatically after a few seconds. The Twitch add-on has its own console window; close that window or press **Ctrl + C** to stop it.
-
-If you run the Twitch source rather than the compiled add-on, install its dependency first:
+Install and run the Twitch add-on:
 
 ```powershell
 py -m pip install "twitchAPI==4.6.1"
+py twitch_auth.py
 ```
 
-## Build it yourself
-
-The local build script uses a pinned Nuitka version so local and CI builds use the same compiler. On Windows, run:
+Install and run the audio visualizer:
 
 ```powershell
+py -m pip install "soundcard==0.4.6" "numpy==2.5.5"
+py audio_visualizer.py
+```
+
+For capture troubleshooting, list devices with `py audio_visualizer.py --list-devices`.
+
+## Build locally with Nuitka
+
+Run these commands from the repository folder on the platform you are building for. Nuitka builds for the OS it runs on; it does not create Windows binaries from Linux or macOS.
+
+```powershell
+# Main desktop application
 py build_rubber_ring.py
-```
 
-To build the Twitch companion as well:
-
-```powershell
+# Twitch companion
 py build_rubber_ring.py --twitch-addon
+
+# Audio visualizer
+py build_rubber_ring.py --audio-visualizer
 ```
 
-The first build can take a little longer while Nuitka downloads and prepares its compiler tools. The output is written to the `dist` folder. GitHub Actions caches Nuitka's downloaded helpers and compiler objects, plus pip packages, separately for the main app and Twitch add-on. Later builds on the same runner type can reuse those caches.
+The builder installs pinned dependencies automatically. The Twitch and audio companions are console applications so their setup messages, device information and errors remain visible. Output is written under `dist/`.
 
-GitHub Actions also builds the project automatically. A push to `main` creates downloadable workflow artifacts. The workflow caches Nuitka build files, C compiler objects (where `ccache` is available), and pip downloads separately for the desktop app and Twitch add-on. Pushing a version tag such as `v1.0.2` starts a build and publishes a GitHub Release with the compiled files attached.
+## GitHub builds and releases
 
-The cursor overlay currently relies on Windows APIs, so the Windows build is the one intended for everyday use. Linux and macOS overlay builds are experimental and are not fully functional yet. The Twitch listener is separate, but it still needs a running Rubber Ring API to display alerts.
+GitHub Actions builds the main application, Twitch add-on and audio visualizer on native Windows, macOS and Linux runners. Caches are separated by platform and target to reuse Nuitka, C compiler and pip data between runs.
 
-## API
+- A push to `main` or `master` creates downloadable Actions artifacts.
+- Pushing a new version tag such as `v1.1.0` builds all targets and publishes a GitHub Release with the compiled packages attached.
 
-The API is available at `http://127.0.0.1:8765` while the desktop app is running.
+The Windows desktop app is the supported Rubber Ring overlay build. macOS/Linux desktop overlay outputs are experimental compile artifacts. The audio and Twitch companions compile for all three platforms, but the complete integration still requires a working local Rubber Ring API server.
+
+## Local API
+
+The desktop app exposes `http://127.0.0.1:8765`. It is intentionally bound to loopback and has no authentication; do not expose this port to the internet or an untrusted network.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| `GET` | `/health` | Check whether the app is running. |
-| `POST` | `/update` | Change the cursor ring text, colour, or visibility. |
-| `POST` | `/overlay` | Update ring, horizontal text, pixel map, sound and timeout together. |
-| `GET` / `POST` | `/horizontal` | Read or change the horizontal text. |
+| `GET` | `/health` | Check whether the desktop app is running. |
+| `POST` | `/update` | Change ring text, color or visibility. |
+| `POST` | `/overlay` | Send a combined ring, text, sprite, sound and duration alert. |
+| `GET` / `POST` | `/horizontal` | Read or change horizontal text. |
 | `GET` / `POST` | `/pixel-map` | Read or change the pixel-art layer. |
-| `GET` | `/sounds` | List available sound presets. |
+| `GET` | `/sounds` | List built-in sound presets. |
 | `POST` | `/sound` | Play a preset or custom sound matrix. |
 | `GET` / `POST` | `/alerts` | List or add reminders. |
 | `POST` | `/alerts/{id}/toggle` | Pause or resume a reminder. |
 | `POST` | `/alerts/{id}/delete` | Delete a reminder. |
+| `GET` | `/visualizer` | Read the current visualizer state. |
+| `POST` | `/visualizer/frame` | Send the latest spectrum frame. |
+| `POST` | `/visualizer/stop` | Hide the spectrum display. |
 
-For example, this plays the built-in soothing sound:
+A visualizer frame is a short list of normalized levels, not audio samples:
 
 ```json
 {
-  "preset": "soothing"
+  "levels": [0.12, 0.25, 0.61, 0.9, 0.42, 0.18],
+  "rows": 12,
+  "color": "#00FFAA",
+  "accent_color": "#37BFFF",
+  "peak_color": "#FF4BC8",
+  "visible": true
 }
 ```
 
-A full alert can be sent in one request:
+Levels must be between `0` and `1`; up to 32 columns and 16 rows are supported. Frames are coalesced so a slow overlay never accumulates an unbounded queue of old audio updates.
+
+For example, the following sends one alert with a built-in sound:
 
 ```json
 {
   "ring": {"text": "NEW FOLLOWER", "color": "#00CCFF", "visible": true},
-  "horizontal": {"text": "WELCOME!", "color": "#FFFFFF", "visible": true, "offset_y": 68},
+  "horizontal": {"text": "WELCOME!", "color": "#FFFFFF", "visible": true},
   "pixel_map": {"clear": true},
   "sound": {"preset": "success"},
   "duration": 6
 }
 ```
 
-The endpoint returns HTTP `202`. Sending another alert replaces the current one. The app uses a generation-checked timer, so an expired earlier alert cannot hide a newer notification. Twitch sends this combined request rather than making separate calls for each visual layer and sound.
+## Notes
 
-The API is intended for local use. It has no authentication, so keep it bound to `127.0.0.1` and do not expose port `8765` to the internet or an untrusted network.
-
-## Configuration and security
-
-Twitch credentials and tokens are saved in your user profile:
-
-- Windows: `%APPDATA%\\RubberRingFollower\\`
-- macOS: `~/Library/Application Support/RubberRingFollower/`
-- Linux: `~/.config/rubber-ring-follower/`
-
-Keep those files private. Do not commit Twitch credentials, OAuth tokens, or local application data to this repository. If a Twitch Client Secret has ever been shared publicly, revoke it in the Twitch Developer Console and create a new one.
+The overlay API is for local integrations. Companion programs should use `127.0.0.1`, check `/health` before sending events, and stop their own loops when closed. The visualizer sends amplitude levels only; captured audio stays in memory and is not written to disk.

@@ -11,6 +11,7 @@ application-data folder. Nothing secret is written beside this script.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import ctypes
@@ -536,8 +537,37 @@ async def on_redeem(data) -> None:
 # Start authentication and EventSub
 # ---------------------------------------------------------------------------
 
-async def main() -> int:
-    global ALERT_DURATION
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Connect Twitch EventSub alerts to Rubber Ring Follower.")
+    parser.add_argument("--test-alert", action="store_true", help="Send a sample alert to Rubber Ring and exit.")
+    parser.add_argument("--check-api", action="store_true", help="Check the local Rubber Ring API and exit.")
+    parser.add_argument("--api-url", default=RING_BASE_URL, help="Rubber Ring API base URL.")
+    return parser
+
+
+async def main(argv: list[str] | None = None) -> int:
+    global ALERT_DURATION, RING_BASE_URL
+    args = build_parser().parse_args(argv)
+    RING_BASE_URL = args.api_url.rstrip("/")
+
+    if args.check_api:
+        if check_ring_health():
+            LOGGER.info("Rubber Ring API is responding at %s", RING_BASE_URL)
+            return 0
+        LOGGER.error("Rubber Ring API is not responding at %s", RING_BASE_URL)
+        return 2
+
+    if args.test_alert:
+        if not check_ring_health():
+            LOGGER.error("Rubber Ring API is not responding at %s", RING_BASE_URL)
+            return 2
+        sent = await notify("TWITCH TEST • ", "YOUR ALERTS ARE WORKING", "#9146FF", "twitch", "connected")
+        if sent:
+            LOGGER.info("Test alert sent successfully.")
+            return 0
+        LOGGER.error("The test alert could not be sent.")
+        return 1
+
     try:
         config = get_twitch_config()
     except RuntimeError as error:
