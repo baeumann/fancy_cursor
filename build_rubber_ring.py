@@ -11,7 +11,7 @@ Usage (from the folder containing this file):
 The main app uses a batched Pyglet/OpenGL renderer when available and keeps
 its original Tk canvas as an automatic fallback.
 
-Optional: --standalone, --debug-console, --version 1.2.0.0
+Optional: --onefile (opt-in), --standalone, --debug-console, --version 1.2.0.0
 
 Nuitka builds for the OS on which it is running; it does not cross-compile.
 Use .github/workflows/build.yml to build Windows, macOS and Linux artifacts
@@ -28,6 +28,7 @@ is ported. The explicit --experimental-nonwindows-build flag is required.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -35,6 +36,7 @@ import re
 import shutil
 import subprocess
 import sys
+from zipfile import ZIP_DEFLATED, ZipFile
 
 APP_NAME = "RubberRingFollower"
 PRODUCT_NAME = "Rubber Ring Follower"
@@ -570,7 +572,7 @@ def make_command(
     if standalone:
         mode = "standalone"
     elif host == "windows":
-        # Windows users expect one portable .exe.
+        # Explicit --onefile opt-in. Windows defaults to standalone.
         mode = "onefile"
     else:
         # macOS app bundle / Linux desktop entry.
@@ -687,6 +689,42 @@ def find_artifact(*, host: str, standalone: bool) -> Path | None:
     return None
 
 
+
+def package_windows_standalone(artifact: Path, version: str) -> Path:
+    """Zip the complete Nuitka standalone directory and write its SHA-256."""
+    if platform.system().lower() != "windows":
+        raise RuntimeError("Windows standalone packaging can only run on Windows.")
+
+    bundle_dir = artifact.parent
+    if bundle_dir == DIST_DIR or not bundle_dir.is_dir():
+        raise RuntimeError(
+            "Nuitka standalone output folder was not found. Expected the executable "
+            "inside a .dist directory."
+        )
+
+    release_dir = DIST_DIR / "release"
+    release_dir.mkdir(parents=True, exist_ok=True)
+    archive_stem = f"RubberRingFollower-windows-{platform.machine().lower()}-v{version}"
+    archive_path = release_dir / f"{archive_stem}.zip"
+
+    if archive_path.exists():
+        archive_path.unlink()
+
+    with ZipFile(archive_path, "w", ZIP_DEFLATED) as package:
+        for path in sorted(bundle_dir.rglob("*")):
+            if path.is_file():
+                package.write(path, Path(APP_NAME) / path.relative_to(bundle_dir))
+
+    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    checksum_path = archive_path.with_suffix(archive_path.suffix + ".sha256")
+    checksum_path.write_text(
+        f"{digest}  {archive_path.name}\n",
+        encoding="utf-8",
+    )
+    print(f"Standalone package: {archive_path}")
+    print(f"SHA-256: {digest}")
+    return archive_path
+
 def build_main_application(
     *,
     host: str,
@@ -780,8 +818,19 @@ def build_main_application(
         )
         return 1
 
+    package_path = None
+    if host == "windows" and standalone:
+        try:
+            package_path = package_windows_standalone(artifact, version)
+        except (OSError, RuntimeError) as error:
+            print(f"\nERROR: Could not package Windows standalone build: {error}", file=sys.stderr)
+            return 1
+
     print("\nMAIN APPLICATION BUILD SUCCESSFUL")
     print(f"Artifact: {artifact}")
+    if package_path is not None:
+        print(f"Download package: {package_path}")
+        print("Run RubberRingFollower.exe from the extracted RubberRingFollower folder; keep the other bundled files beside it.")
     print("When launched, the control panel is configured to open automatically.")
     print("Renderer: batched OpenGL (GPU where supported), with Tk fallback.")
     print("Set RUBBER_RING_RENDERER=tk to force the fallback renderer.")
@@ -826,10 +875,16 @@ def main() -> int:
         action="store_true",
         help="Build only twitch_chat_overlay.py as a separate one-file console executable.",
     )
-    parser.add_argument(
+    packaging_mode = parser.add_mutually_exclusive_group()
+    packaging_mode.add_argument(
         "--standalone",
         action="store_true",
-        help="Use a folder-based distribution for the main app (also applies in --all mode).",
+        help="Use a folder-based distribution for the main app (the Windows default).",
+    )
+    packaging_mode.add_argument(
+        "--onefile",
+        action="store_true",
+        help="Opt in to a self-extracting one-file Windows executable. Not recommended for public downloads.",
     )
     parser.add_argument(
         "--debug-console",
@@ -863,6 +918,8 @@ def main() -> int:
     if host not in {"windows", "macos", "linux"}:
         print(f"ERROR: Unsupported build host: {platform.system()}", file=sys.stderr)
         return 2
+    if args.onefile and host != "windows":
+        parser.error("--onefile is an opt-in Windows packaging mode only.")
 
     # No target selector means build all four. --all is an explicit alias.
     build_all = not (args.main_only or args.twitch_addon or args.audio_visualizer or args.twitch_chat)
@@ -873,19 +930,22 @@ def main() -> int:
                     else (["twitch-chat"] if args.twitch_chat else ["audio"])))
     )
 
-    if selected_targets != ["main"] and (args.standalone or args.debug_console):
+    if selected_targets != ["main"] and (args.standalone or args.onefile or args.debug_console):
         if not build_all:
             parser.error("--standalone and --debug-console apply only to the main application.")
         print(
-            "[build] Note: --standalone/--debug-console apply only to the main app; "
+            "[build] Note: --standalone/--onefile/--debug-console apply only to the main app; "
             "the companion executables keep their normal console settings.",
             flush=True,
         )
 
     if "main" in selected_targets:
+        # Windows defaults to a non-self-extracting standalone folder. This
+        # avoids Nuitka one-file extraction, which can attract AV heuristics.
+        use_standalone = args.standalone or (host == "windows" and not args.onefile)
         result = build_main_application(
             host=host,
-            standalone=args.standalone,
+            standalone=use_standalone,
             debug_console=args.debug_console,
             version=args.version,
             skip_install=args.skip_install,

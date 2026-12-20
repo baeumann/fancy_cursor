@@ -6,6 +6,7 @@ A small Windows cursor overlay with a browser control panel, reminders, sound ef
 
 Get the latest builds from the [Releases page](https://github.com/baeumann/fancy_cursor/releases):
 
+- **RubberRingFollower (Windows)** — download the standalone ZIP, extract it, then run `RubberRingFollower\RubberRingFollower.exe`. The ZIP includes the runtime files beside the executable. A `.sha256` file is provided for integrity checks.
 - **RubberRingFollower** — the desktop overlay and browser control panel.
 - **RubberRingTwitchAddon** — Twitch EventSub notifications (follows, subs, cheers, raids and redemptions).
 - **RubberRingTwitchChat** — optional live chat bubbles beside the cursor.
@@ -94,6 +95,20 @@ RubberRingFollower.exe --renderer=tk
 A fatal startup exception is now written, including its Python traceback, to `%APPDATA%\RubberRingFollower\logs\startup.log` and shown in a Windows error dialog. Animation callback errors are also caught; if the OpenGL renderer fails after startup, the app attempts one controlled switch to Tk and rebuilds the visible layers. If the Tk renderer itself fails, the app displays an error instead of silently stopping its animation loop.
 
 The existing browser control panel, local API, taskbar entry, click-through behavior and `Ctrl + Alt + F12` exit shortcut are retained.
+
+## Windows executable packaging
+
+The public Windows desktop download is now built in Nuitka **standalone** mode and distributed as a ZIP containing the executable and its required runtime files. It does not self-extract its payload into a temporary directory on every launch, unlike a Nuitka `--onefile` executable. This can reduce one common source of antivirus heuristics, but it does not guarantee that every antivirus product will accept an unsigned binary. Do not disable antivirus or add broad exclusions to run it. If a security product flags the build, check the exact detection name and submit the file to the vendor for review.
+
+On Windows, running the local builder with no options uses the standalone package for the main application:
+
+```powershell
+py build_rubber_ring.py --main-only
+```
+
+The output includes Nuitka's standalone `.dist` folder under `dist/` for testing and `dist/release/RubberRingFollower-windows-<architecture>-v<version>.zip` for distribution, plus a matching `.zip.sha256` checksum file. The old single-file format remains available only as an explicit opt-in with `--onefile`; it is not the recommended public download.
+
+After extracting the release ZIP, run `RubberRingFollower\RubberRingFollower.exe`. Keep the other files in the extracted folder; do not move the EXE by itself.
 
 ## Twitch add-on
 
@@ -352,7 +367,3 @@ short burst of fine particles in the layer's accent color. Particles are drawn
 in the GPU batch, fade out quickly, and are capped to keep their cost bounded.
 The Tk fallback does not render this effect. You can check the active renderer
 and current particle count at `http://127.0.0.1:8765/renderer`.
-
-### Linux CI build prerequisites
-
-The GitHub Actions Linux jobs disable an optional `packages.microsoft.com` apt source if it is present on the runner before installing build packages. Rubber Ring does not use packages from that repository; disabling it avoids unrelated HTTP 403/signature errors from blocking Ubuntu package installation. Ubuntu's own repositories remain enabled.

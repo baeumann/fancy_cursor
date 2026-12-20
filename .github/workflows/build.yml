@@ -69,35 +69,9 @@ jobs:
 
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
-        shell: bash
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-
-          # The hosted Ubuntu image can include an optional Microsoft apt feed.
-          # Rubber Ring does not use it; a transient 403 from that feed must not
-          # prevent installation of the build dependencies from Ubuntu itself.
-          for source_file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-            [[ -f "$source_file" ]] || continue
-            if grep -qi 'packages.microsoft.com' "$source_file"; then
-              echo "Disabling optional Microsoft apt source: $source_file"
-              sudo mv "$source_file" "${source_file}.disabled"
-            fi
-          done
-          if [[ -f /etc/apt/sources.list ]] && grep -qi 'packages.microsoft.com' /etc/apt/sources.list; then
-            echo "Disabling Microsoft apt entries in /etc/apt/sources.list"
-            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
-          fi
-
-          # Verify the failing feed is no longer active before refreshing indexes.
-          if grep -Rqi --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d 2>/dev/null; then
-            echo "::error::A Microsoft apt source is still enabled after cleanup."
-            grep -Rni --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d || true
-            exit 1
-          fi
-
-          sudo apt-get update -o Acquire::Retries=3 -o Acquire::https::Timeout=30
-          sudo apt-get install -y --no-install-recommends build-essential patchelf ccache tk-dev tcl-dev
+          sudo apt-get update
+          sudo apt-get install -y build-essential patchelf ccache tk-dev tcl-dev
           ccache -M 500M
 
       - name: Install macOS compiler cache
@@ -109,9 +83,9 @@ jobs:
       - name: Verify Tkinter
         run: python -c "import tkinter; print('Tk', tkinter.TkVersion)"
 
-      - name: Build Windows executable
+      - name: Build Windows standalone distribution
         if: matrix.platform == 'windows'
-        run: python build_rubber_ring.py --main-only --version 1.0.0.0
+        run: python build_rubber_ring.py --main-only --standalone --version 1.0.0.0
 
       - name: Build macOS/Linux experimental artifact
         if: matrix.platform != 'windows'
@@ -123,8 +97,12 @@ jobs:
           mkdir -p package
           case "${{ matrix.platform }}" in
             windows)
-              test -f "dist/RubberRingFollower.exe"
-              cp "dist/RubberRingFollower.exe" "package/RubberRingFollower-windows-${{ runner.arch }}.exe"
+              archive="$(find dist/release -maxdepth 1 -type f -name '*.zip' -print -quit)"
+              test -n "$archive"
+              test -f "$archive.sha256"
+              cp "$archive" package/
+              cp "$archive.sha256" package/
+              echo "Packaged standalone Windows distribution: $archive"
               ;;
             macos)
               app_path="$(find dist -maxdepth 3 -type d -name '*.app' -print -quit)"
@@ -206,35 +184,9 @@ jobs:
 
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
-        shell: bash
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-
-          # The hosted Ubuntu image can include an optional Microsoft apt feed.
-          # Rubber Ring does not use it; a transient 403 from that feed must not
-          # prevent installation of the build dependencies from Ubuntu itself.
-          for source_file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-            [[ -f "$source_file" ]] || continue
-            if grep -qi 'packages.microsoft.com' "$source_file"; then
-              echo "Disabling optional Microsoft apt source: $source_file"
-              sudo mv "$source_file" "${source_file}.disabled"
-            fi
-          done
-          if [[ -f /etc/apt/sources.list ]] && grep -qi 'packages.microsoft.com' /etc/apt/sources.list; then
-            echo "Disabling Microsoft apt entries in /etc/apt/sources.list"
-            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
-          fi
-
-          # Verify the failing feed is no longer active before refreshing indexes.
-          if grep -Rqi --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d 2>/dev/null; then
-            echo "::error::A Microsoft apt source is still enabled after cleanup."
-            grep -Rni --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d || true
-            exit 1
-          fi
-
-          sudo apt-get update -o Acquire::Retries=3 -o Acquire::https::Timeout=30
-          sudo apt-get install -y --no-install-recommends build-essential patchelf ccache
+          sudo apt-get update
+          sudo apt-get install -y build-essential patchelf ccache
           ccache -M 500M
 
       - name: Install macOS compiler cache
@@ -334,35 +286,9 @@ jobs:
 
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
-        shell: bash
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-
-          # The hosted Ubuntu image can include an optional Microsoft apt feed.
-          # Rubber Ring does not use it; a transient 403 from that feed must not
-          # prevent installation of the build dependencies from Ubuntu itself.
-          for source_file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-            [[ -f "$source_file" ]] || continue
-            if grep -qi 'packages.microsoft.com' "$source_file"; then
-              echo "Disabling optional Microsoft apt source: $source_file"
-              sudo mv "$source_file" "${source_file}.disabled"
-            fi
-          done
-          if [[ -f /etc/apt/sources.list ]] && grep -qi 'packages.microsoft.com' /etc/apt/sources.list; then
-            echo "Disabling Microsoft apt entries in /etc/apt/sources.list"
-            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
-          fi
-
-          # Verify the failing feed is no longer active before refreshing indexes.
-          if grep -Rqi --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d 2>/dev/null; then
-            echo "::error::A Microsoft apt source is still enabled after cleanup."
-            grep -Rni --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d || true
-            exit 1
-          fi
-
-          sudo apt-get update -o Acquire::Retries=3 -o Acquire::https::Timeout=30
-          sudo apt-get install -y --no-install-recommends build-essential patchelf ccache
+          sudo apt-get update
+          sudo apt-get install -y build-essential patchelf ccache
           ccache -M 500M
 
       - name: Install macOS compiler cache
@@ -462,35 +388,9 @@ jobs:
 
       - name: Install Linux audio and compiler dependencies
         if: matrix.platform == 'linux'
-        shell: bash
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-
-          # The hosted Ubuntu image can include an optional Microsoft apt feed.
-          # Rubber Ring does not use it; a transient 403 from that feed must not
-          # prevent installation of the build dependencies from Ubuntu itself.
-          for source_file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-            [[ -f "$source_file" ]] || continue
-            if grep -qi 'packages.microsoft.com' "$source_file"; then
-              echo "Disabling optional Microsoft apt source: $source_file"
-              sudo mv "$source_file" "${source_file}.disabled"
-            fi
-          done
-          if [[ -f /etc/apt/sources.list ]] && grep -qi 'packages.microsoft.com' /etc/apt/sources.list; then
-            echo "Disabling Microsoft apt entries in /etc/apt/sources.list"
-            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
-          fi
-
-          # Verify the failing feed is no longer active before refreshing indexes.
-          if grep -Rqi --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d 2>/dev/null; then
-            echo "::error::A Microsoft apt source is still enabled after cleanup."
-            grep -Rni --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d || true
-            exit 1
-          fi
-
-          sudo apt-get update -o Acquire::Retries=3 -o Acquire::https::Timeout=30
-          sudo apt-get install -y --no-install-recommends build-essential patchelf ccache libpulse0 libpulse-dev
+          sudo apt-get update
+          sudo apt-get install -y build-essential patchelf ccache libpulse0 libpulse-dev
           ccache -M 500M
 
       - name: Install macOS compiler cache
