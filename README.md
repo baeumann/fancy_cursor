@@ -24,6 +24,49 @@ The overlay can be closed from the browser panel, from its Windows taskbar entry
 - Built-in notification sounds and custom sound matrices.
 - A local HTTP API for scripts and companion tools.
 
+## GPU-accelerated cursor renderer
+
+On Windows the overlay now tries a batched Pyglet/OpenGL renderer first. Ring text, outlines, pixel-map cells, chat bubbles, reminder cards and audio-visualizer cells are retained and drawn in batches, instead of asking Tkinter to repaint each canvas object individually. The OpenGL driver handles the drawing where hardware acceleration is available; the actual cursor tracking and spring physics still run on the CPU.
+
+If a suitable OpenGL/transparent-window configuration is unavailable, the application automatically falls back to the original Tk canvas. The selected renderer and the OpenGL vendor/renderer string are written to:
+
+`%APPDATA%\RubberRingFollower\logs\renderer.log`
+
+You can select a renderer explicitly before starting the application:
+
+```powershell
+# Default: try OpenGL, fall back to Tk if startup fails
+py rubber_ring_web.pyw
+
+# Force the OpenGL renderer (show an error rather than falling back)
+$env:RUBBER_RING_RENDERER = "opengl"
+py rubber_ring_web.pyw
+
+# Force the original Tk renderer
+$env:RUBBER_RING_RENDERER = "tk"
+py rubber_ring_web.pyw
+
+# Check active renderer, GPU driver and frame timings
+Invoke-RestMethod http://127.0.0.1:8765/renderer | Format-List
+```
+
+The active backend and live performance counters are available at `http://127.0.0.1:8765/renderer`. The response includes the OpenGL vendor/renderer string, current FPS, frame interval, render time and number of retained drawing objects. The `info` field identifies the graphics driver (for example NVIDIA, AMD or Intel); it can also reveal a software renderer such as llvmpipe. The endpoint reports frame/render timing, not a GPU-utilization percentage.
+
+Example response:
+
+```json
+{
+  "backend": "opengl",
+  "info": "OpenGL renderer: ...",
+  "fps": 60.0,
+  "frame_ms": 16.7,
+  "render_ms": 2.4,
+  "objects": 84
+}
+```
+
+OpenGL support depends on the system graphics driver and transparent-window support. If OpenGL fails during startup or while rendering, the application logs the error and restores the Tk renderer with the active ring, horizontal text, pixel map, chat bubbles and visualizer state. Check `%APPDATA%\RubberRingFollower\logs\renderer.log` for details. The existing browser control panel, local API, taskbar entry, click-through behavior and `Ctrl + Alt + F12` exit shortcut are retained.
+
 ## Twitch add-on
 
 The Twitch companion listens for follows, subscriptions, cheers, raids and channel point redemptions. It sends each event to the overlay as one combined `/overlay` request, including the text, sprite, sound and display duration.
@@ -157,7 +200,7 @@ Run one command from the repository folder to build the main app and all three o
 py build_rubber_ring.py
 ```
 
-The builder installs SoundCard, CFFI (including its native `_cffi_backend` extension) and a NumPy version compatible with your Python interpreter when needed, then runs the targets in order: main application, Twitch alerts add-on, optional Twitch chat add-on, then audio visualizer. For the visualizer it uses `numpy>=1.26,<2.5` rather than forcing one NumPy release: pip selects the newest release in that range that supports the Python version being used. The upper bound avoids NumPy 2.5.x, which requires Python 3.12 or newer. The outputs are kept in separate folders under `dist/` so one build does not overwrite another:
+Keep `gpu_renderer.py` next to `rubber_ring_web.pyw`; the builder checks for it and bundles it into the main executable. When running from source rather than building the executable, install the GPU renderer with `py -m pip install pyglet==2.1.19`. The builder installs Pyglet for the GPU renderer, SoundCard, CFFI (including its native `_cffi_backend` extension) and a NumPy version compatible with your Python interpreter when needed, then runs the targets in order: main application, Twitch alerts add-on, optional Twitch chat add-on, then audio visualizer. For the visualizer it uses `numpy>=1.26,<2.5` rather than forcing one NumPy release: pip selects the newest release in that range that supports the Python version being used. The upper bound avoids NumPy 2.5.x, which requires Python 3.12 or newer. The outputs are kept in separate folders under `dist/` so one build does not overwrite another:
 
 On Windows, the output is arranged like this (the executable names use `.bin` on Linux and macOS; the main macOS app is packaged as `.app`):
 
@@ -207,6 +250,7 @@ The desktop app exposes `http://127.0.0.1:8765`. It is intentionally bound to lo
 | Method | Endpoint | Purpose |
 |---|---|---|
 | `GET` | `/health` | Check whether the desktop app is running. |
+| `GET` | `/renderer` | Report the active renderer, GPU driver string, FPS, frame/render time and object count. |
 | `POST` | `/update` | Change ring text, color or visibility. |
 | `POST` | `/overlay` | Send a combined ring, text, sprite, sound and duration alert. |
 | `GET` / `POST` | `/horizontal` | Read or change horizontal text. |

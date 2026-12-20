@@ -8,6 +8,9 @@ Usage (from the folder containing this file):
     python build_rubber_ring.py --twitch-chat      # build the optional chat overlay connector
     python build_rubber_ring.py --audio-visualizer # build only the audio visualizer
 
+The main app uses a batched Pyglet/OpenGL renderer when available and keeps
+its original Tk canvas as an automatic fallback.
+
 Optional: --standalone, --debug-console, --version 1.2.0.0
 
 Nuitka builds for the OS on which it is running; it does not cross-compile.
@@ -47,9 +50,11 @@ SOUNDCARD_VERSION = "0.4.6"
 NUMPY_REQUIREMENT = "numpy>=1.26,<2.5"
 CFFI_REQUIREMENT = "cffi>=1.16"
 NUITKA_VERSION = "4.4.4"
+PYGLET_VERSION = "2.1.19"
 DEFAULT_VERSION = "1.0.0.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
 SOURCE_FILE = SCRIPT_DIR / "rubber_ring_web.pyw"
+GPU_RENDERER_SOURCE_FILE = SCRIPT_DIR / "gpu_renderer.py"
 TWITCH_SOURCE_FILE = SCRIPT_DIR / "twitch_auth.py"
 TWITCH_CHAT_SOURCE_FILE = SCRIPT_DIR / "twitch_chat_overlay.py"
 DIST_DIR = SCRIPT_DIR / "dist"
@@ -118,6 +123,35 @@ def ensure_nuitka(*, skip_install: bool) -> None:
             f"nuitka=={NUITKA_VERSION}", "zstandard",
         ],
         description=f"Installing pinned Nuitka {NUITKA_VERSION} and one-file compression support",
+    )
+
+
+def ensure_gpu_renderer(*, skip_install: bool) -> None:
+    """Install the pinned Pyglet renderer used by the main desktop overlay."""
+    check = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from importlib.metadata import version; "
+            f"assert version('pyglet') == '{PYGLET_VERSION}'",
+        ],
+        cwd=SCRIPT_DIR,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if check.returncode == 0:
+        return
+
+    if skip_install:
+        raise SystemExit(
+            f"Pyglet {PYGLET_VERSION} is not installed for this Python interpreter.\n"
+            f'Install it with: "{sys.executable}" -m pip install "pyglet=={PYGLET_VERSION}"'
+        )
+
+    run(
+        [sys.executable, "-m", "pip", "install", "--upgrade", f"pyglet=={PYGLET_VERSION}"],
+        description=f"Installing GPU renderer dependency Pyglet {PYGLET_VERSION}",
     )
 
 
@@ -550,6 +584,9 @@ def make_command(
         "nuitka",
         f"--mode={mode}",
         "--enable-plugin=tk-inter",
+        "--include-module=gpu_renderer",
+        "--include-package=pyglet",
+        "--include-package-data=pyglet",
         "--output-dir=" + str(DIST_DIR),
         "--output-filename=" + output_name,
         "--product-name=" + PRODUCT_NAME,
@@ -660,10 +697,14 @@ def build_main_application(
     experimental_nonwindows_build: bool,
 ) -> int:
     """Build the main desktop overlay for the current host platform."""
-    if not SOURCE_FILE.is_file():
+    missing_sources = [
+        path.name for path in (SOURCE_FILE, GPU_RENDERER_SOURCE_FILE) if not path.is_file()
+    ]
+    if missing_sources:
         print(
-            f"ERROR: Could not find {SOURCE_FILE.name}.\n"
-            "Put build_rubber_ring.py in the same folder as rubber_ring_web.pyw.",
+            "ERROR: Missing required main-application source file(s): "
+            + ", ".join(missing_sources)
+            + ". Put build_rubber_ring.py, rubber_ring_web.pyw and gpu_renderer.py in the same folder.",
             file=sys.stderr,
         )
         return 2
@@ -706,6 +747,7 @@ def build_main_application(
 
     try:
         ensure_nuitka(skip_install=skip_install)
+        ensure_gpu_renderer(skip_install=skip_install)
         clean_previous_output()
         run(
             make_command(
@@ -741,6 +783,8 @@ def build_main_application(
     print("\nMAIN APPLICATION BUILD SUCCESSFUL")
     print(f"Artifact: {artifact}")
     print("When launched, the control panel is configured to open automatically.")
+    print("Renderer: batched OpenGL (GPU where supported), with Tk fallback.")
+    print("Set RUBBER_RING_RENDERER=tk to force the fallback renderer.")
     print("API address: http://127.0.0.1:8765")
     if host != "windows":
         print("WARNING: This is a compile-only experimental artifact; the overlay backend is Windows-only.")

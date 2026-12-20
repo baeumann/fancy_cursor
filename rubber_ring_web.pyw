@@ -19,15 +19,19 @@ from pathlib import Path
 import queue
 import re
 import struct
+import sys
 import threading
 import time
 import tkinter as tk
+from typing import Any
 import wave
 from io import BytesIO
 from tkinter import messagebox
 from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 import webbrowser
+
+from gpu_renderer import PygletCanvas
 
 try:
     import winsound
@@ -114,6 +118,14 @@ EXIT_HOTKEY_ID = 0x5252
 
 update_queue: queue.Queue[dict[str, object]] = queue.Queue()
 sound_queue: queue.Queue[dict[str, object] | None] = queue.Queue()
+renderer_runtime: dict[str, object] = {
+    "backend": "starting",
+    "info": "Renderer has not initialized yet.",
+    "fps": 0.0,
+    "frame_ms": 0.0,
+    "render_ms": 0.0,
+    "objects": 0,
+}
 
 # Combined alerts use a generation token so an expired timer from an older
 # alert can never hide a newer one. The lock also serializes simultaneous API
@@ -1564,6 +1576,9 @@ class RingAPIHandler(BaseHTTPRequestHandler):
         if path == "/health":
             self._send_json(200, {"status": "ok"})
             return
+        if path == "/renderer":
+            self._send_json(200, dict(renderer_runtime))
+            return
         if path == "/alerts":
             self._send_json(200, {"alerts": alert_store.list_alerts()})
             return
@@ -1835,32 +1850,67 @@ class RubberRingFollower:
 
         self.user32 = ctypes.windll.user32
         self.root = tk.Tk()
-        self.root.title("Rubber Ring Follower")
+        self.root.title("Rubber Ring Follower Controller")
 
         self.screen_width = self.user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
         self.screen_height = self.user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
         self.screen_left = self.user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
         self.screen_top = self.user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
 
-        self.root.geometry(
-            f"{self.screen_width}x{self.screen_height}"
-            f"+{self.screen_left}+{self.screen_top}"
-        )
-        self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
-        self.root.attributes("-transparentcolor", BACKGROUND_KEY)
+        self.renderer_name = "tk"
+        self.renderer_info = "Tk Canvas fallback"
+        self.overlay_hwnd: int | None = None
+        self.canvas: Any = None
+        self._metrics_last_frame = time.perf_counter()
+        self._metrics_window_started = self._metrics_last_frame
+        self._metrics_frame_count = 0
+        self._metrics_last_render_ms = 0.0
+        self.last_toast_alert: dict[str, object] | None = None
+        requested_renderer = self._requested_renderer()
+        if requested_renderer not in {"auto", "opengl", "gpu", "tk"}:
+            raise ValueError(
+                "RUBBER_RING_RENDERER must be one of: auto, opengl, gpu, tk."
+            )
 
-        self.canvas = tk.Canvas(
-            self.root,
-            width=self.screen_width,
-            height=self.screen_height,
-            bg=BACKGROUND_KEY,
-            highlightthickness=0,
-            borderwidth=0,
-        )
-        self.canvas.pack(fill="both", expand=True)
+        if requested_renderer != "tk":
+            try:
+                # The hidden Tk root still owns the HTTP/reminder event loop.
+                # The visible, click-through desktop surface is a separate
+                # transparent OpenGL window rendered in GPU batches.
+                self.root.withdraw()
+                self.canvas = PygletCanvas(
+                    self.screen_width,
+                    self.screen_height,
+                    screen_left=self.screen_left,
+                    screen_top=self.screen_top,
+                    on_close=lambda: update_queue.put({"action": "shutdown"}),
+                )
+                self.renderer_name = "opengl"
+                self.renderer_info = self.canvas.renderer_info
+                self.overlay_hwnd = self.canvas.hwnd
+                renderer_runtime.update(backend=self.renderer_name, info=self.renderer_info)
+                self._write_renderer_log(self.renderer_info)
+            except Exception as error:
+                if self.canvas is not None:
+                    try:
+                        self.canvas.close()
+                    except Exception:
+                        pass
+                self.canvas = None
+                self.root.deiconify()
+                self._write_renderer_log(
+                    f"OpenGL renderer unavailable; using Tk fallback. Reason: {error}"
+                )
+                if requested_renderer in {"opengl", "gpu"}:
+                    raise OSError(
+                        "The OpenGL renderer was requested but could not start. "
+                        "Use RUBBER_RING_RENDERER=tk to force the fallback, or "
+                        "RUBBER_RING_RENDERER=auto to allow fallback automatically. "
+                        f"Details: {error}"
+                    ) from error
 
-        self._configure_overlay_window()
+        if self.canvas is None:
+            self._create_tk_overlay()
         self.hotkey_thread: threading.Thread | None = None
         self.hotkey_thread_id: int | None = None
         self.hotkey_registered = False
@@ -1909,6 +1959,52 @@ class RubberRingFollower:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.animate()
         self.root.mainloop()
+
+    @staticmethod
+    def _requested_renderer() -> str:
+        """Select auto/OpenGL/Tk from an environment variable or CLI switch."""
+        configured = os.environ.get("RUBBER_RING_RENDERER", "").strip().lower()
+        if configured:
+            return configured
+        for argument in sys.argv[1:]:
+            if argument.startswith("--renderer="):
+                return argument.split("=", 1)[1].strip().lower()
+        return "auto"
+
+    @staticmethod
+    def _write_renderer_log(message: str) -> None:
+        """Append renderer selection and startup errors to the user's log folder."""
+        try:
+            log_dir = APP_DATA_DIR / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            with (log_dir / "renderer.log").open("a", encoding="utf-8") as stream:
+                stream.write(f"[{datetime.now().isoformat(timespec='seconds')}] {message}\n")
+        except OSError:
+            pass
+
+    def _create_tk_overlay(self) -> None:
+        """Create the original color-keyed Tk overlay as a safe fallback."""
+        self.root.geometry(
+            f"{self.screen_width}x{self.screen_height}"
+            f"+{self.screen_left}+{self.screen_top}"
+        )
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-transparentcolor", BACKGROUND_KEY)
+        self.canvas = tk.Canvas(
+            self.root,
+            width=self.screen_width,
+            height=self.screen_height,
+            bg=BACKGROUND_KEY,
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        self.canvas.pack(fill="both", expand=True)
+        self._configure_overlay_window()
+        self.renderer_name = "tk"
+        self.renderer_info = "Tk Canvas fallback"
+        renderer_runtime.update(backend=self.renderer_name, info=self.renderer_info)
+        self._write_renderer_log(self.renderer_info)
 
     def _configure_overlay_window(self) -> None:
         """Make the overlay transparent and click-through, but keep a taskbar entry."""
@@ -2037,6 +2133,94 @@ class RubberRingFollower:
             pass
         self.hotkey_thread_id = None
 
+    def _update_renderer_metrics(self, render_ms: float) -> None:
+        """Publish lightweight frame/render metrics through GET /renderer."""
+        now = time.perf_counter()
+        frame_ms = max(0.0, (now - self._metrics_last_frame) * 1000.0)
+        self._metrics_last_frame = now
+        self._metrics_frame_count += 1
+        self._metrics_last_render_ms = max(0.0, render_ms)
+
+        window_elapsed = now - self._metrics_window_started
+        if window_elapsed >= 1.0:
+            fps = self._metrics_frame_count / max(window_elapsed, 0.001)
+            item_count = len(getattr(self.canvas, "items", {}))
+            if not item_count and self.renderer_name == "tk":
+                try:
+                    item_count = len(self.canvas.find_all())
+                except Exception:
+                    item_count = 0
+            renderer_runtime.update(
+                backend=self.renderer_name,
+                info=self.renderer_info,
+                fps=round(fps, 1),
+                frame_ms=round(frame_ms, 2),
+                render_ms=round(self._metrics_last_render_ms, 2),
+                objects=item_count,
+            )
+            self._metrics_frame_count = 0
+            self._metrics_window_started = now
+
+    def _switch_to_tk_renderer(self, reason: Exception) -> None:
+        """Fall back to Tk after an OpenGL failure and recreate current layers."""
+        if self.renderer_name != "opengl":
+            raise RuntimeError(f"Overlay rendering failed: {reason}") from reason
+
+        self._write_renderer_log(
+            f"OpenGL rendering failed at runtime; switching to Tk fallback. Reason: {reason}"
+        )
+        previous_canvas = self.canvas
+        self.canvas = None
+        if previous_canvas is not None:
+            try:
+                previous_canvas.close()
+            except Exception:
+                pass
+
+        # A GPU overlay uses a separate Pyglet window while Tk is withdrawn.
+        # Restore the Tk root and recreate all currently active drawable layers.
+        self.root.deiconify()
+        self.nodes.clear()
+        self.horizontal_nodes.clear()
+        self.pixel_nodes.clear()
+        self.visualizer_nodes.clear()
+        self.visualizer_grid_shape = None
+        self.chat_bubbles.clear()
+        self.chat_message_ids = ()
+        self.toast_items.clear()
+
+        self._create_tk_overlay()
+        self._rebuild_ring()
+        self._rebuild_horizontal_text()
+        self._rebuild_pixel_map()
+
+        if self.visualizer_levels:
+            visualizer_state = copy.deepcopy(self.visualizer_config)
+            visualizer_state["levels"] = list(self.visualizer_levels)
+            self._apply_visualizer_frame(visualizer_state)
+
+        self._rebuild_chat_bubbles()
+        if self.last_toast_alert is not None:
+            self._show_alert_toast(self.last_toast_alert, play_sound=False)
+
+        self._write_renderer_log("Tk fallback restored all active overlay layers.")
+
+    def _render_overlay_frame(self) -> None:
+        """Render one frame; switch to Tk if the GPU backend fails at runtime."""
+        render_started = time.perf_counter()
+        try:
+            self.canvas.update_idletasks()
+        except Exception as error:
+            if self.renderer_name != "opengl":
+                self._write_renderer_log(f"Tk overlay render error: {error}")
+                raise
+            self._switch_to_tk_renderer(error)
+            self.canvas.update_idletasks()
+
+        self.root.update_idletasks()
+        render_ms = (time.perf_counter() - render_started) * 1000.0
+        self._update_renderer_metrics(render_ms)
+
     def _flush_overlay_paint(self) -> None:
         """Force Tk and Windows to repaint the transparent overlay immediately.
 
@@ -2048,10 +2232,11 @@ class RubberRingFollower:
         try:
             self.canvas.update_idletasks()
             self.root.update_idletasks()
-            flags = 0x0001 | 0x0004 | 0x0100 | 0x0080  # INVALIDATE, ERASE, UPDATENOW, ALLCHILDREN
-            self.user32.RedrawWindow(self.overlay_hwnd, None, None, flags)
-            self.user32.UpdateWindow(self.overlay_hwnd)
-        except (AttributeError, OSError, tk.TclError):
+            if self.renderer_name != "opengl" and self.overlay_hwnd:
+                flags = 0x0001 | 0x0004 | 0x0100 | 0x0080  # INVALIDATE, ERASE, UPDATENOW, ALLCHILDREN
+                self.user32.RedrawWindow(self.overlay_hwnd, None, None, flags)
+                self.user32.UpdateWindow(self.overlay_hwnd)
+        except (AttributeError, OSError, tk.TclError, RuntimeError):
             # A failed forced repaint must never interrupt the animation loop.
             pass
 
@@ -2520,9 +2705,10 @@ class RubberRingFollower:
         return energy
 
 
-    def _show_alert_toast(self, alert: dict[str, object]) -> None:
+    def _show_alert_toast(self, alert: dict[str, object], *, play_sound: bool = True) -> None:
         """Show a high-contrast reminder card at the top-right of the screen."""
         self._clear_alert_toast()
+        self.last_toast_alert = copy.deepcopy(alert)
 
         title = str(alert.get("title", "Reminder"))[:MAX_ALERT_TITLE_LENGTH]
         time_text = str(alert.get("time", datetime.now().strftime("%H:%M")))
@@ -2558,10 +2744,11 @@ class RubberRingFollower:
         sound_name = str(alert.get("sound", "soothing")).strip().lower()
         if sound_name not in SOUND_PRESETS:
             sound_name = "soothing"
-        try:
-            self.sound_player.play(normalize_sound_payload({"preset": sound_name}))
-        except ValueError:
-            pass
+        if play_sound:
+            try:
+                self.sound_player.play(normalize_sound_payload({"preset": sound_name}))
+            except ValueError:
+                pass
         self.toast_after_id = self.root.after(12000, self._clear_alert_toast)
 
     def _clear_alert_toast(self) -> None:
@@ -2574,6 +2761,7 @@ class RubberRingFollower:
         for item in self.toast_items:
             self.canvas.delete(item)
         self.toast_items.clear()
+        self.last_toast_alert = None
 
     def _process_api_queue(self) -> bool:
         needs_rebuild = False
@@ -2708,6 +2896,7 @@ class RubberRingFollower:
         visualizer_active = self.visualizer_visible and bool(self.visualizer_nodes)
         chat_active = bool(self.chat_bubbles)
         if not (ring_active or horizontal_active or pixel_map_active or visualizer_active or chat_active):
+            self._render_overlay_frame()
             self.root.after(100, self.animate)
             return
 
@@ -2748,6 +2937,11 @@ class RubberRingFollower:
         total_energy += self._step_audio_visualizer(mouse_x, mouse_y)
         total_energy += self._step_chat_bubbles(mouse_x, mouse_y)
 
+        # Draw once after all layers have updated. The OpenGL backend submits
+        # retained batches to the GPU; the Tk fallback flushes its idle tasks.
+        # A render-time exception from OpenGL switches to Tk and reconstructs
+        # active layers rather than terminating the application's animation.
+        self._render_overlay_frame()
         delay_ms = 24 if total_energy < 0.05 and not updated else 16
         self.root.after(delay_ms, self.animate)
 
@@ -2788,6 +2982,11 @@ class RubberRingFollower:
             self.http_server.shutdown()
             self.http_server.server_close()
             self.http_server = None
+        if self.renderer_name == "opengl" and self.canvas is not None:
+            try:
+                self.canvas.close()
+            except Exception:
+                pass
         try:
             self.root.destroy()
         except tk.TclError:
