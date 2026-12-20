@@ -23,6 +23,7 @@ build/
 data/
 user_token.json
 twitch_user_token.json
+twitch_chat_user_token.json
 alerts.json
 *.log
 

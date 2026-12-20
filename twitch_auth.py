@@ -190,7 +190,15 @@ def save_config(config: dict[str, str]) -> None:
 
 
 class ProtectedTokenStorageHelper(UserAuthenticationStorageHelper):
-    """Keep OAuth tokens encrypted with DPAPI on Windows and mode 0600 elsewhere."""
+    """Keep OAuth tokens encrypted with DPAPI on Windows and mode 0600 elsewhere.
+
+    ``storage_path`` can be overridden so independent add-ons (alerts and chat)
+    keep tokens with different Twitch scopes instead of overwriting each other.
+    """
+
+    def __init__(self, twitch: Twitch, target_scopes: list[AuthScope], storage_path: str | Path = TOKEN_FILE) -> None:
+        self.token_path = Path(storage_path)
+        super().__init__(twitch, target_scopes, storage_path=str(self.token_path))
 
     async def _default_auth_gen(self, twitch: Twitch, scopes: list[AuthScope]) -> tuple[str, str]:
         """Run Twitch's browser flow with its callback server bound to loopback only."""
@@ -211,22 +219,22 @@ class ProtectedTokenStorageHelper(UserAuthenticationStorageHelper):
                 "storage": "dpapi-v1",
                 "data": base64.b64encode(_dpapi_transform(token_data, protect=True)).decode("ascii"),
             }).encode("utf-8")
-        temporary = TOKEN_FILE.with_suffix(TOKEN_FILE.suffix + ".tmp")
+        temporary = self.token_path.with_suffix(self.token_path.suffix + ".tmp")
         temporary.write_bytes(token_data)
         try:
             temporary.chmod(0o600)
         except OSError:
             pass
-        temporary.replace(TOKEN_FILE)
+        temporary.replace(self.token_path)
         try:
-            TOKEN_FILE.chmod(0o600)
+            self.token_path.chmod(0o600)
         except OSError:
             pass
 
     def _load_tokens(self) -> dict[str, str] | None:
-        if not TOKEN_FILE.is_file():
+        if not self.token_path.is_file():
             return None
-        stored = json.loads(TOKEN_FILE.read_text(encoding="utf-8"))
+        stored = json.loads(self.token_path.read_text(encoding="utf-8"))
         was_protected = isinstance(stored, dict) and stored.get("storage") == "dpapi-v1"
         if was_protected:
             encrypted = base64.b64decode(stored["data"], validate=True)

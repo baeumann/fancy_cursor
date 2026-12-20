@@ -2,9 +2,10 @@
 """Build Rubber Ring Follower with Nuitka for the current host platform.
 
 Usage (from the folder containing this file):
-    python build_rubber_ring.py                    # build all three executables
+    python build_rubber_ring.py                    # build all four executables
     python build_rubber_ring.py --main-only        # build only the desktop overlay
-    python build_rubber_ring.py --twitch-addon     # build only the Twitch connector
+    python build_rubber_ring.py --twitch-addon     # build the Twitch alerts connector
+    python build_rubber_ring.py --twitch-chat      # build the optional chat overlay connector
     python build_rubber_ring.py --audio-visualizer # build only the audio visualizer
 
 Optional: --standalone, --debug-console, --version 1.2.0.0
@@ -38,6 +39,9 @@ FILE_DESCRIPTION = "Rubber Ring Follower desktop overlay and local API"
 TWITCH_APP_NAME = "RubberRingTwitchAddon"
 TWITCH_PRODUCT_NAME = "Rubber Ring Twitch Add-on"
 TWITCH_FILE_DESCRIPTION = "Twitch EventSub connector for Rubber Ring Follower"
+TWITCH_CHAT_APP_NAME = "RubberRingTwitchChat"
+TWITCH_CHAT_PRODUCT_NAME = "Rubber Ring Twitch Chat Add-on"
+TWITCH_CHAT_FILE_DESCRIPTION = "Optional Twitch chat bubble overlay for Rubber Ring Follower"
 TWITCH_API_VERSION = "4.6.1"
 SOUNDCARD_VERSION = "0.4.6"
 NUMPY_REQUIREMENT = "numpy>=1.26,<2.5"
@@ -47,8 +51,10 @@ DEFAULT_VERSION = "1.0.0.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
 SOURCE_FILE = SCRIPT_DIR / "rubber_ring_web.pyw"
 TWITCH_SOURCE_FILE = SCRIPT_DIR / "twitch_auth.py"
+TWITCH_CHAT_SOURCE_FILE = SCRIPT_DIR / "twitch_chat_overlay.py"
 DIST_DIR = SCRIPT_DIR / "dist"
 TWITCH_DIST_DIR = DIST_DIR / "twitch-addon"
+TWITCH_CHAT_DIST_DIR = DIST_DIR / "twitch-chat-addon"
 AUDIO_VISUALIZER_SOURCE_FILE = SCRIPT_DIR / "audio_visualizer.py"
 AUDIO_VISUALIZER_APP_NAME = "RubberRingAudioVisualizer"
 AUDIO_VISUALIZER_PRODUCT_NAME = "Rubber Ring Audio Visualizer"
@@ -119,7 +125,11 @@ def clean_previous_output() -> None:
     """Clean the main app output without deleting a previously built Twitch add-on."""
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     for child in DIST_DIR.iterdir():
-        if child.resolve() in {TWITCH_DIST_DIR.resolve(), AUDIO_VISUALIZER_DIST_DIR.resolve()}:
+        if child.resolve() in {
+            TWITCH_DIST_DIR.resolve(),
+            TWITCH_CHAT_DIST_DIR.resolve(),
+            AUDIO_VISUALIZER_DIST_DIR.resolve(),
+        }:
             continue
         print(f"[build] Removing previous build output: {child}", flush=True)
         if child.is_dir():
@@ -273,6 +283,89 @@ def build_twitch_addon(*, host: str, version: str, skip_install: bool) -> int:
     print(f"Artifact: {artifact}")
     print("Run this executable in a terminal; it handles first-run Twitch authentication.")
     print("Output directory: " + str(TWITCH_DIST_DIR))
+    return 0
+
+
+def clean_twitch_chat_output() -> None:
+    """Clean only the optional Twitch chat add-on output directory."""
+    if TWITCH_CHAT_DIST_DIR.exists():
+        print(f"[build] Removing previous {TWITCH_CHAT_DIST_DIR}", flush=True)
+        shutil.rmtree(TWITCH_CHAT_DIST_DIR)
+    TWITCH_CHAT_DIST_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def make_twitch_chat_command(*, host: str, version: str) -> list[str]:
+    """Build the optional Twitch chat connector as its own console executable."""
+    output_name = TWITCH_CHAT_APP_NAME + (".exe" if host == "windows" else ".bin")
+    command = [
+        sys.executable,
+        "-m",
+        "nuitka",
+        "--mode=onefile",
+        "--output-dir=" + str(TWITCH_CHAT_DIST_DIR),
+        "--output-filename=" + output_name,
+        "--product-name=" + TWITCH_CHAT_PRODUCT_NAME,
+        "--file-description=" + TWITCH_CHAT_FILE_DESCRIPTION,
+        "--include-package=twitchAPI",
+        "--include-package-data=certifi",
+        "--show-progress",
+        "--assume-yes-for-downloads",
+        "--remove-output",
+    ]
+    if host == "windows":
+        command.extend([
+            "--windows-console-mode=force",
+            "--product-version=" + version,
+            "--file-version=" + version,
+        ])
+    command.append(str(TWITCH_CHAT_SOURCE_FILE))
+    return command
+
+
+def find_twitch_chat_artifact(*, host: str) -> Path | None:
+    expected_name = TWITCH_CHAT_APP_NAME + (".exe" if host == "windows" else ".bin")
+    expected = TWITCH_CHAT_DIST_DIR / expected_name
+    if expected.is_file():
+        return expected
+    return next((item for item in TWITCH_CHAT_DIST_DIR.rglob(expected_name) if item.is_file()), None)
+
+
+def build_twitch_chat_addon(*, host: str, version: str, skip_install: bool) -> int:
+    """Build the optional, separately launched Twitch chat bubble connector."""
+    if not TWITCH_CHAT_SOURCE_FILE.is_file():
+        print(f"ERROR: Could not find {TWITCH_CHAT_SOURCE_FILE.name} beside this builder.", file=sys.stderr)
+        return 2
+    print("=" * 68)
+    print(" Rubber Ring Follower - optional Twitch chat add-on build")
+    print("=" * 68)
+    print(f"Host:    {platform.system()} ({sys.platform})")
+    print(f"Python:  {sys.executable}")
+    print(f"Source:  {TWITCH_CHAT_SOURCE_FILE}")
+    print(f"Version: {version}")
+    print("Mode:    one-file executable (console enabled)")
+    try:
+        ensure_nuitka(skip_install=skip_install)
+        ensure_twitch_api(skip_install=skip_install)
+        clean_twitch_chat_output()
+        run(
+            make_twitch_chat_command(host=host, version=version),
+            description=f"Compiling optional Twitch chat add-on for {platform.system()}",
+        )
+    except subprocess.CalledProcessError as error:
+        print(f"\nERROR: Twitch chat add-on build failed with exit code {error.returncode}.", file=sys.stderr)
+        return error.returncode or 1
+    except (OSError, RuntimeError) as error:
+        print(f"\nERROR: {error}", file=sys.stderr)
+        return 1
+
+    artifact = find_twitch_chat_artifact(host=host)
+    if artifact is None:
+        print(f"ERROR: Twitch chat executable was not found inside {TWITCH_CHAT_DIST_DIR}.", file=sys.stderr)
+        return 1
+    print("\nTWITCH CHAT ADD-ON BUILD SUCCESSFUL")
+    print(f"Artifact: {artifact}")
+    print("Run this executable separately when you want chat bubbles beside the cursor.")
+    print(f"Output directory: {TWITCH_CHAT_DIST_DIR}")
     return 0
 
 
@@ -659,7 +752,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Build all Rubber Ring Follower executables for the current host OS. "
-            "With no target option, the main app, Twitch add-on and audio visualizer are built."
+            "With no target option, the main app, Twitch alerts, optional Twitch chat and audio visualizer are built."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -667,7 +760,7 @@ def main() -> int:
     targets.add_argument(
         "--all",
         action="store_true",
-        help="Build all three executables (this is also the default).",
+        help="Build all four executables (this is also the default).",
     )
     targets.add_argument(
         "--main-only",
@@ -683,6 +776,11 @@ def main() -> int:
         "--audio-visualizer",
         action="store_true",
         help="Build only audio_visualizer.py as a one-file console executable.",
+    )
+    targets.add_argument(
+        "--twitch-chat",
+        action="store_true",
+        help="Build only twitch_chat_overlay.py as a separate one-file console executable.",
     )
     parser.add_argument(
         "--standalone",
@@ -722,12 +820,13 @@ def main() -> int:
         print(f"ERROR: Unsupported build host: {platform.system()}", file=sys.stderr)
         return 2
 
-    # No target selector means build all three. --all is an explicit alias.
-    build_all = not (args.main_only or args.twitch_addon or args.audio_visualizer)
+    # No target selector means build all four. --all is an explicit alias.
+    build_all = not (args.main_only or args.twitch_addon or args.audio_visualizer or args.twitch_chat)
     selected_targets = (
-        ["main", "twitch", "audio"] if build_all
+        ["main", "twitch", "twitch-chat", "audio"] if build_all
         else (["main"] if args.main_only
-              else (["twitch"] if args.twitch_addon else ["audio"]))
+              else (["twitch"] if args.twitch_addon
+                    else (["twitch-chat"] if args.twitch_chat else ["audio"])))
     )
 
     if selected_targets != ["main"] and (args.standalone or args.debug_console):
@@ -760,6 +859,15 @@ def main() -> int:
         if result != 0:
             return result
 
+    if "twitch-chat" in selected_targets:
+        result = build_twitch_chat_addon(
+            host=host,
+            version=args.version,
+            skip_install=args.skip_install,
+        )
+        if result != 0:
+            return result
+
     if "audio" in selected_targets:
         result = build_audio_visualizer(
             host=host,
@@ -775,6 +883,8 @@ def main() -> int:
     print(f"Host platform: {platform.system()}")
     print(f"Targets: {', '.join(selected_targets)}")
     print(f"Output directory: {DIST_DIR}")
+    if "twitch-chat" in selected_targets:
+        print(f"Optional Twitch chat executable: {TWITCH_CHAT_DIST_DIR}")
     if host != "windows" and "main" in selected_targets:
         print("Note: the main overlay is an experimental compile-only artifact on this platform.")
     return 0

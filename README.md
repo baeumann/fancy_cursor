@@ -1,13 +1,14 @@
 # Rubber Ring Follower
 
-A small Windows cursor overlay with a browser control panel, reminders, sound effects and a local API. Two optional companion programs connect Twitch events and live audio to the overlay.
+A small Windows cursor overlay with a browser control panel, reminders, sound effects and a local API. Optional companion programs connect Twitch alerts, Twitch chat and live audio to the overlay.
 
 ## Downloads
 
 Get the latest builds from the [Releases page](https://github.com/baeumann/fancy_cursor/releases):
 
 - **RubberRingFollower** — the desktop overlay and browser control panel.
-- **RubberRingTwitchAddon** — Twitch EventSub notifications.
+- **RubberRingTwitchAddon** — Twitch EventSub notifications (follows, subs, cheers, raids and redemptions).
+- **RubberRingTwitchChat** — optional live chat bubbles beside the cursor.
 - **RubberRingAudioVisualizer** — live audio spectrum display.
 
 Start Rubber Ring Follower first. Its control panel opens automatically at `http://127.0.0.1:8765`.
@@ -41,6 +42,40 @@ RubberRingTwitchAddon.exe --test-alert
 The first command checks the local API. The second sends a sample notification without connecting to Twitch. Close the console or press **Ctrl + C** to stop the listener.
 
 Twitch settings and OAuth tokens are stored in the user's application-data folder, not in this repository. On Windows, the Client Secret and token data are encrypted with DPAPI for the current Windows user. Never commit credentials or token files to GitHub. If a Client Secret has been exposed, revoke it and create a new one in the Twitch Developer Console.
+
+## Optional Twitch chat overlay
+
+The chat overlay is a separate add-on. It does not run when you start `RubberRingTwitchAddon`, so chat stays hidden unless you launch `RubberRingTwitchChat` yourself.
+
+Start Rubber Ring Follower, then run:
+
+```powershell
+RubberRingTwitchChat.exe
+```
+
+On first use, the chat add-on reuses the Client ID, Client Secret and channel saved by the regular Twitch add-on, then requests the additional `user:read:chat` permission in your browser. The chat permission has its own token file, so it does not overwrite the token used for alerts. Set the Twitch application's OAuth redirect URL to `http://localhost:17563` if you have not already done so.
+
+The chat feed appears in dark bubbles beside the cursor, normally to its left. It shows up to seven recent messages, including username colors and available moderator/VIP/subscriber badges. Near the left edge of the display it flips to the right so the bubbles remain visible. Messages disappear after 15 seconds by default.
+
+Useful commands:
+
+```powershell
+# Check that Rubber Ring is running
+RubberRingTwitchChat.exe --check-api
+
+# Send a sample bubble without connecting to Twitch
+RubberRingTwitchChat.exe --test-message
+
+# Clear the current chat bubbles
+RubberRingTwitchChat.exe --clear-chat
+
+# Keep each message visible for 25 seconds
+RubberRingTwitchChat.exe --duration 25
+```
+
+Close the chat add-on console or press **Ctrl + C** to stop it. Stopping the add-on also clears the visible messages. The regular Twitch alerts add-on continues working independently.
+
+Twitch chat uses EventSub's `channel.chat.message` subscription and the `user:read:chat` scope. See the [Twitch chat EventSub documentation](https://dev.twitch.tv/docs/eventsub/eventsub-subscription-types/#channel-chat-message) for details.
 
 ## Audio visualizer
 
@@ -99,6 +134,12 @@ py -m pip install "twitchAPI==4.6.1"
 py twitch_auth.py
 ```
 
+Run the optional chat overlay separately (it reuses the saved Twitch app credentials but requests its own chat permission/token):
+
+```powershell
+py twitch_chat_overlay.py
+```
+
 Install and run the audio visualizer:
 
 ```powershell
@@ -110,13 +151,13 @@ For capture troubleshooting, list devices with `py audio_visualizer.py --list-de
 
 ## Build locally with Nuitka
 
-Run one command from the repository folder to build all three executables for the computer you're using:
+Run one command from the repository folder to build the main app and all three optional companions for the computer you're using:
 
 ```powershell
 py build_rubber_ring.py
 ```
 
-The builder installs SoundCard, CFFI (including its native `_cffi_backend` extension) and a NumPy version compatible with your Python interpreter when needed, then runs the targets in order: main application, Twitch add-on, then audio visualizer. For the visualizer it uses `numpy>=1.26,<2.5` rather than forcing one NumPy release: pip selects the newest release in that range that supports the Python version being used. The upper bound avoids NumPy 2.5.x, which requires Python 3.12 or newer. The three outputs are kept in separate folders under `dist/` so one build does not overwrite another:
+The builder installs SoundCard, CFFI (including its native `_cffi_backend` extension) and a NumPy version compatible with your Python interpreter when needed, then runs the targets in order: main application, Twitch alerts add-on, optional Twitch chat add-on, then audio visualizer. For the visualizer it uses `numpy>=1.26,<2.5` rather than forcing one NumPy release: pip selects the newest release in that range that supports the Python version being used. The upper bound avoids NumPy 2.5.x, which requires Python 3.12 or newer. The outputs are kept in separate folders under `dist/` so one build does not overwrite another:
 
 On Windows, the output is arranged like this (the executable names use `.bin` on Linux and macOS; the main macOS app is packaged as `.app`):
 
@@ -125,6 +166,8 @@ On Windows, the output is arranged like this (the executable names use `.bin` on
  ├── RubberRingFollower.exe
  ├── twitch-addon/
  │   └── RubberRingTwitchAddon.exe
+ ├── twitch-chat-addon/
+ │   └── RubberRingTwitchChat.exe
  └── audio-visualizer/
      └── RubberRingAudioVisualizer.exe
 ```
@@ -134,6 +177,7 @@ To build just one program, use a target option:
 ```powershell
 py build_rubber_ring.py --main-only
 py build_rubber_ring.py --twitch-addon
+py build_rubber_ring.py --twitch-chat
 py build_rubber_ring.py --audio-visualizer
 ```
 
@@ -143,18 +187,18 @@ On Windows, the main application build produces the usable cursor overlay. The m
 python3 build_rubber_ring.py --experimental-nonwindows-build
 ```
 
-That override does not make the main overlay run on macOS/Linux; it only allows Nuitka to compile it for testing. If you only need the portable companion tools on those systems, build them individually with `--twitch-addon` and `--audio-visualizer`.
+That override does not make the main overlay run on macOS/Linux; it only allows Nuitka to compile it for testing. If you only need the companion tools on those systems, build them individually with `--twitch-addon`, `--twitch-chat` and `--audio-visualizer`.
 
 Nuitka builds for the OS it runs on; it does not cross-compile Windows binaries from Linux/macOS or vice versa. The Twitch and audio companions are console applications so their setup messages, device information and errors remain visible.
 
 ## GitHub builds and releases
 
-GitHub Actions builds the main application, Twitch add-on and audio visualizer on native Windows, macOS and Linux runners. Caches are separated by platform and target to reuse Nuitka, C compiler and pip data between runs.
+GitHub Actions builds the main application, Twitch alerts add-on, optional Twitch chat add-on and audio visualizer on native Windows, macOS and Linux runners. Caches are separated by platform and target to reuse Nuitka, C compiler and pip data between runs.
 
 - A push to `main` or `master` creates downloadable Actions artifacts.
 - Pushing a new version tag such as `v1.1.0` builds all targets and publishes a GitHub Release with the compiled packages attached.
 
-The Windows desktop app is the supported Rubber Ring overlay build. macOS/Linux desktop overlay outputs are experimental compile artifacts. The audio and Twitch companions compile for all three platforms, but the complete integration still requires a working local Rubber Ring API server.
+The Windows desktop app is the supported Rubber Ring overlay build. macOS/Linux desktop overlay outputs are experimental compile artifacts. The audio and Twitch companions compile for all three platforms, but the complete integration still requires a working local Rubber Ring API server. The main cursor overlay is currently supported on Windows.
 
 ## Local API
 
@@ -175,6 +219,9 @@ The desktop app exposes `http://127.0.0.1:8765`. It is intentionally bound to lo
 | `GET` | `/visualizer` | Read the current visualizer state. |
 | `POST` | `/visualizer/frame` | Send the latest spectrum frame. |
 | `POST` | `/visualizer/stop` | Hide the spectrum display. |
+| `GET` | `/chat` | Read the currently visible chat bubbles. |
+| `POST` | `/chat` | Add a Twitch chat message to the cursor-side feed. |
+| `POST` | `/chat/clear` | Clear all visible chat bubbles. |
 
 A visualizer frame is a short list of normalized levels, not audio samples:
 
@@ -206,6 +253,20 @@ For example, the following sends one alert with a built-in sound:
 ## Notes
 
 The overlay API is for local integrations. Companion programs should use `127.0.0.1`, check `/health` before sending events, and stop their own loops when closed. The visualizer sends amplitude levels only; captured audio stays in memory and is not written to disk.
+
+A local chat integration can send a message like this:
+
+```json
+{
+  "username": "viewer_name",
+  "message": "Nice play!",
+  "color": "#55B9FF",
+  "badges": ["MOD", "SUB"],
+  "duration": 15
+}
+```
+
+The API keeps at most seven active messages. The feed is empty by default and only appears when a companion sends chat messages.
 
 ### Windows build warning
 

@@ -171,6 +171,17 @@ _visualizer_state_lock = threading.RLock()
 visualizer_state = copy.deepcopy(DEFAULT_VISUALIZER_STATE)
 visualizer_frame_queue: queue.Queue[dict[str, object]] = queue.Queue(maxsize=1)
 
+# Twitch chat is an optional, independent overlay layer. It stays empty unless
+# the separate RubberRingTwitchChat add-on sends messages to POST /chat.
+CHAT_MAX_MESSAGES = 7
+CHAT_MAX_USERNAME_LENGTH = 32
+CHAT_MAX_MESSAGE_LENGTH = 500
+CHAT_BUBBLE_WIDTH = 340
+CHAT_DEFAULT_DURATION = 15.0
+CHAT_BUBBLE_GAP = 8
+_chat_lock = threading.RLock()
+_chat_messages: list[dict[str, object]] = []
+
 
 # ---------------------------------------------------------------------------
 # Reminder storage and scheduling
@@ -1067,6 +1078,9 @@ HTML_UI = r"""<!DOCTYPE html>
 # ---------------------------------------------------------------------------
 
 _HEX_COLOR_PATTERN = re.compile(r"^#?[0-9a-fA-F]{6}$")
+_CHAT_FALLBACK_COLORS = (
+    "#55B9FF", "#E5A4FF", "#62D6A4", "#FFB86B", "#F08BAA", "#A7A2FF",
+)
 
 
 def normalize_color(value: object) -> str:
@@ -1077,6 +1091,85 @@ def normalize_color(value: object) -> str:
     if not color.startswith("#"):
         color = f"#{color}"
     return color.upper()
+
+
+def _fallback_chat_color(username: str) -> str:
+    index = sum((position + 1) * ord(character) for position, character in enumerate(username))
+    return _CHAT_FALLBACK_COLORS[index % len(_CHAT_FALLBACK_COLORS)]
+
+
+def normalize_chat_message(payload: object) -> dict[str, object]:
+    """Validate one Twitch chat message before it reaches the desktop canvas."""
+    if not isinstance(payload, dict):
+        raise ValueError("The request body must be a JSON object.")
+
+    username = str(payload.get("username", "")).strip()[:CHAT_MAX_USERNAME_LENGTH]
+    message = str(payload.get("message", "")).strip()
+    if not username:
+        raise ValueError("username is required.")
+    if not message:
+        raise ValueError("message is required.")
+    if len(message) > CHAT_MAX_MESSAGE_LENGTH:
+        raise ValueError(f"message cannot exceed {CHAT_MAX_MESSAGE_LENGTH} characters.")
+
+    raw_color = payload.get("color")
+    color = _fallback_chat_color(username) if raw_color in (None, "") else normalize_color(raw_color)
+
+    raw_badges = payload.get("badges", [])
+    if not isinstance(raw_badges, list):
+        raise ValueError("badges must be a list of strings.")
+    badges = [str(item).strip().upper()[:12] for item in raw_badges[:4] if str(item).strip()]
+
+    raw_duration = payload.get("duration", CHAT_DEFAULT_DURATION)
+    if isinstance(raw_duration, bool) or not isinstance(raw_duration, (int, float)):
+        raise ValueError("duration must be a number between 2 and 120 seconds.")
+    duration = float(raw_duration)
+    if not math.isfinite(duration) or not 2 <= duration <= 120:
+        raise ValueError("duration must be between 2 and 120 seconds.")
+
+    now = time.monotonic()
+    return {
+        "id": uuid.uuid4().hex,
+        "username": username,
+        "message": message,
+        "color": color,
+        "badges": badges,
+        "received_at": now,
+        "expires_at": now + duration,
+        "duration": duration,
+    }
+
+
+def _get_active_chat_messages() -> list[dict[str, object]]:
+    now = time.monotonic()
+    with _chat_lock:
+        _chat_messages[:] = [
+            item for item in _chat_messages
+            if float(item.get("expires_at", 0.0)) > now
+        ]
+        return copy.deepcopy(_chat_messages)
+
+
+def enqueue_chat_message(payload: object) -> dict[str, object]:
+    message = normalize_chat_message(payload)
+    with _chat_lock:
+        now = time.monotonic()
+        _chat_messages[:] = [
+            item for item in _chat_messages
+            if float(item.get("expires_at", 0.0)) > now
+        ]
+        _chat_messages.append(message)
+        if len(_chat_messages) > CHAT_MAX_MESSAGES:
+            del _chat_messages[:-CHAT_MAX_MESSAGES]
+        count = len(_chat_messages)
+    update_queue.put({"action": "chat_refresh"})
+    return {"queued": True, "message_id": message["id"], "visible_messages": count}
+
+
+def clear_chat_messages() -> None:
+    with _chat_lock:
+        _chat_messages.clear()
+    update_queue.put({"action": "chat_clear"})
 
 
 def normalize_update_payload(payload: object) -> dict[str, object]:
@@ -1494,6 +1587,19 @@ class RingAPIHandler(BaseHTTPRequestHandler):
             with _visualizer_state_lock:
                 self._send_json(200, copy.deepcopy(visualizer_state))
             return
+        if path == "/chat":
+            messages = _get_active_chat_messages()
+            public_messages = [
+                {key: item[key] for key in ("id", "username", "message", "color", "badges", "duration")}
+                for item in messages
+            ]
+            self._send_json(200, {
+                "messages": public_messages,
+                "max_messages": CHAT_MAX_MESSAGES,
+                "position": "left-of-cursor",
+                "appearance": "bubbles",
+            })
+            return
         if path == "/update":
             params = parse_qs(parsed.query, keep_blank_values=True)
             payload = {key: values[0] for key, values in params.items() if values}
@@ -1531,6 +1637,20 @@ class RingAPIHandler(BaseHTTPRequestHandler):
                 self._send_json(202, result)
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
                 self._send_json(400, {"error": str(error)})
+            return
+
+        if path == "/chat":
+            try:
+                payload = self._read_json()
+                result = enqueue_chat_message(payload)
+                self._send_json(202, result)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+                self._send_json(400, {"error": str(error)})
+            return
+
+        if path == "/chat/clear":
+            clear_chat_messages()
+            self._send_json(200, {"cleared": True})
             return
 
         if path == "/update":
@@ -1682,6 +1802,17 @@ class PixelNode:
 
 
 @dataclass
+class ChatBubble:
+    canvas_ids: tuple[int, int, int, int, int]
+    width: int
+    height: int
+    x: float = 0.0
+    y: float = 0.0
+    velocity_x: float = 0.0
+    velocity_y: float = 0.0
+
+
+@dataclass
 class VisualizerCell:
     canvas_id: int
     column: int
@@ -1755,6 +1886,8 @@ class RubberRingFollower:
         self.visualizer_visible = False
         self.visualizer_last_frame_at = 0.0
         self.visualizer_grid_shape: tuple[int, int, int] | None = None
+        self.chat_bubbles: list[ChatBubble] = []
+        self.chat_message_ids: tuple[str, ...] = ()
         self.animation_phase = 0.0
         self.http_server: RingHTTPServer | None = None
         self.server_thread: threading.Thread | None = None
@@ -2174,6 +2307,101 @@ class RubberRingFollower:
                 node.last_drawn_x, node.last_drawn_y = node.x, node.y
         return energy
 
+    def _rebuild_chat_bubbles(self) -> None:
+        """Recreate up to seven dark chat bubbles beside the cursor."""
+        for bubble in self.chat_bubbles:
+            for canvas_id in bubble.canvas_ids:
+                self.canvas.delete(canvas_id)
+        self.chat_bubbles.clear()
+
+        messages = _get_active_chat_messages()
+        self.chat_message_ids = tuple(str(item.get("id", "")) for item in messages)
+        width = CHAT_BUBBLE_WIDTH
+
+        for item in messages:
+            username = str(item.get("username", "Viewer"))[:CHAT_MAX_USERNAME_LENGTH]
+            message = str(item.get("message", ""))[:CHAT_MAX_MESSAGE_LENGTH]
+            color = str(item.get("color", "#55B9FF"))
+            badges = "  ".join(str(value)[:12] for value in item.get("badges", []))
+
+            background_id = self.canvas.create_rectangle(
+                0, 0, width, 54,
+                fill="#171421", outline="#55416F", width=1,
+            )
+            accent_id = self.canvas.create_rectangle(
+                5, 5, 9, 49, fill=color, outline="",
+            )
+            username_id = self.canvas.create_text(
+                16, 8, text=username, anchor="nw",
+                fill=color, font=("Segoe UI", 9, "bold"),
+            )
+            badges_id = self.canvas.create_text(
+                width - 12, 8, text=badges, anchor="ne",
+                fill="#B8AFCB", font=("Segoe UI", 7, "bold"),
+            )
+            message_id = self.canvas.create_text(
+                16, 25, text=message, anchor="nw", width=width - 30,
+                fill="#F2EFF8", font=("Segoe UI", 9),
+            )
+            bounds = self.canvas.bbox(message_id)
+            text_height = max(16, (bounds[3] - bounds[1]) if bounds else 16)
+            height = max(48, int(text_height + 34))
+            self.canvas.coords(background_id, 0, 0, width, height)
+            self.canvas.coords(accent_id, 5, 5, 9, height - 5)
+            self.chat_bubbles.append(
+                ChatBubble(
+                    canvas_ids=(background_id, accent_id, username_id, badges_id, message_id),
+                    width=width,
+                    height=height,
+                )
+            )
+
+    def _step_chat_bubbles(self, mouse_x: float, mouse_y: float) -> float:
+        """Keep the seven-message stack just left of the cursor, flipping at screen edges."""
+        messages = _get_active_chat_messages()
+        current_ids = tuple(str(item.get("id", "")) for item in messages)
+        if current_ids != self.chat_message_ids:
+            self._rebuild_chat_bubbles()
+        if not self.chat_bubbles:
+            return 0.0
+
+        total_height = sum(bubble.height for bubble in self.chat_bubbles)
+        total_height += CHAT_BUBBLE_GAP * max(0, len(self.chat_bubbles) - 1)
+        gap = 24.0
+        target_x = mouse_x - CHAT_BUBBLE_WIDTH - gap
+        # Cursor coordinates are local to the virtual-screen canvas, so the
+        # canvas bounds always start at (0, 0), even with negative monitor origins.
+        left_limit = 10
+        right_limit = self.screen_width - 10
+        if target_x < left_limit:
+            # Keep bubbles visible when the cursor approaches the left edge.
+            target_x = min(mouse_x + gap, right_limit - CHAT_BUBBLE_WIDTH)
+        target_x = max(left_limit, min(target_x, right_limit - CHAT_BUBBLE_WIDTH))
+
+        target_y = mouse_y - total_height / 2.0
+        top_limit = 10
+        bottom_limit = self.screen_height - 10
+        target_y = max(top_limit, min(target_y, bottom_limit - total_height))
+
+        energy = 0.0
+        y = target_y
+        for bubble in self.chat_bubbles:
+            bubble.velocity_x = (bubble.velocity_x + (target_x - bubble.x) * 0.42) * 0.62
+            bubble.velocity_y = (bubble.velocity_y + (y - bubble.y) * 0.42) * 0.62
+            bubble.x += bubble.velocity_x
+            bubble.y += bubble.velocity_y
+            energy += abs(bubble.velocity_x) + abs(bubble.velocity_y)
+
+            background_id, accent_id, username_id, badges_id, message_id = bubble.canvas_ids
+            x_pos, y_pos = bubble.x, bubble.y
+            self.canvas.coords(background_id, x_pos, y_pos, x_pos + bubble.width, y_pos + bubble.height)
+            self.canvas.coords(accent_id, x_pos + 5, y_pos + 5, x_pos + 9, y_pos + bubble.height - 5)
+            self.canvas.coords(username_id, x_pos + 16, y_pos + 8)
+            self.canvas.coords(badges_id, x_pos + bubble.width - 12, y_pos + 8)
+            self.canvas.coords(message_id, x_pos + 16, y_pos + 25)
+            y += bubble.height + CHAT_BUBBLE_GAP
+        return energy
+
     def _rebuild_visualizer_grid(self, columns: int, rows: int, pixel_size: int) -> None:
         """Create the spectrum cells once; subsequent audio frames only update them."""
         for cell in self.visualizer_nodes:
@@ -2352,6 +2580,7 @@ class RubberRingFollower:
         color_changed = False
         visibility_changed = False
         had_update = False
+        chat_needs_refresh = False
 
         while True:
             try:
@@ -2363,6 +2592,12 @@ class RubberRingFollower:
             if command.get("action") == "shutdown":
                 self.close()
                 return True
+            if command.get("action") == "chat_refresh":
+                chat_needs_refresh = True
+                continue
+            if command.get("action") == "chat_clear":
+                chat_needs_refresh = True
+                continue
             if command.get("action") == "overlay_alert":
                 ring = command.get("ring")
                 horizontal = command.get("horizontal")
@@ -2439,6 +2674,9 @@ class RubberRingFollower:
                     self.visible = new_visibility
                     visibility_changed = True
 
+        if chat_needs_refresh:
+            self._rebuild_chat_bubbles()
+
         # Rebuild on text or color changes instead of only mutating the fill
         # in place.  The ring contains multiple outline canvas items per glyph;
         # rebuilding guarantees that each colored foreground is restored to
@@ -2468,7 +2706,8 @@ class RubberRingFollower:
         horizontal_active = bool(self.horizontal_config.get("visible", False)) and bool(self.horizontal_nodes)
         pixel_map_active = bool(self.pixel_map_config.get("visible", False)) and bool(self.pixel_nodes)
         visualizer_active = self.visualizer_visible and bool(self.visualizer_nodes)
-        if not (ring_active or horizontal_active or pixel_map_active or visualizer_active):
+        chat_active = bool(self.chat_bubbles)
+        if not (ring_active or horizontal_active or pixel_map_active or visualizer_active or chat_active):
             self.root.after(100, self.animate)
             return
 
@@ -2507,6 +2746,7 @@ class RubberRingFollower:
         total_energy += self._step_horizontal_text(mouse_x, mouse_y)
         total_energy += self._step_pixel_map(mouse_x, mouse_y)
         total_energy += self._step_audio_visualizer(mouse_x, mouse_y)
+        total_energy += self._step_chat_bubbles(mouse_x, mouse_y)
 
         delay_ms = 24 if total_energy < 0.05 and not updated else 16
         self.root.after(delay_ms, self.animate)
@@ -2523,6 +2763,15 @@ class RubberRingFollower:
             self.browser_open_timer = None
         self.scheduler.stop()
         self.sound_player.stop()
+        with _chat_lock:
+            _chat_messages.clear()
+        for bubble in self.chat_bubbles:
+            for canvas_id in bubble.canvas_ids:
+                try:
+                    self.canvas.delete(canvas_id)
+                except tk.TclError:
+                    pass
+        self.chat_bubbles.clear()
         with _overlay_alert_lock:
             global _overlay_alert_timer
             if _overlay_alert_timer is not None:
