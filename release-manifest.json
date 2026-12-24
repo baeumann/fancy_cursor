@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "product": "Rubber Ring Follower",
+  "targets": {
+    "windows-x64": [
+      "BUILD_INFO.json",
+      "RubberRingFollower-windows-X64.exe",
+      "RubberRingOBSCompanion-windows-X64.exe",
+      "RubberRingOBSSettings-windows-X64.exe",
+      "RubberRingOBSPlugin-windows-X64.zip",
+      "RubberRingOBSIntegration.zip"
+    ],
+    "linux-x64": [
+      "BUILD_INFO.json",
+      "RubberRingFollower-linux-X64.tar.gz",
+      "RubberRingOBSCompanion-linux-X64",
+      "RubberRingOBSSettings-linux-X64",
+      "RubberRingOBSPlugin-linux-X64.tar.gz",
+      "RubberRingOBSIntegration.zip"
+    ],
+    "macos-arm64": [
+      "BUILD_INFO.json",
+      "RubberRingFollower-macos-ARM64.zip",
+      "RubberRingOBSCompanion-macos-ARM64",
+      "RubberRingOBSSettings-macos-ARM64",
+      "RubberRingOBSPlugin-macos-ARM64.zip",
+      "RubberRingOBSIntegration.zip"
+    ]
+  },
+  "policy": {
+    "fail_on_missing": true,
+    "fail_on_empty": true,
+    "generate_sha256": true,
+    "require_version_metadata": true
+  }
+}

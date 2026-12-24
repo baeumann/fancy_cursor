@@ -1,34 +1,7 @@
-# Python
 __pycache__/
 *.py[cod]
 .venv/
-venv/
-
-# Nuitka / compiler output
-*.build/
-*.dist/
-*.onefile-build/
-dist/
+.pytest_cache/
 build/
-*.pyd
-*.so
-*.dll
-*.o
-*.obj
-
-# Local credentials and runtime data
-.env
-.env.*
-!.env.example
-data/
-user_token.json
-twitch_user_token.json
-twitch_chat_user_token.json
-alerts.json
-*.log
-
-# IDE / OS
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
+dist/
+*.spec
