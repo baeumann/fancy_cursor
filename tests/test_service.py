@@ -74,6 +74,22 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(state["profile"]["monitor"]["x"], 1920)
         self.assertEqual(state["position"]["display"], "right-4k")
 
+
+    def test_specific_monitor_profile_overrides_virtual_desktop_profile(self):
+        self.request("POST", "/v1/profiles", {"profile_id":"primary", "settings":{
+            "monitor":{"x":-1920,"y":0,"width":5760,"height":2160},
+            "output":{"width":1920,"height":1080}
+        }})
+        self.request("POST", "/v1/profiles", {"profile_id":"capture-monitor", "settings":{
+            "monitor":{"x":0,"y":0,"width":2560,"height":1440},
+            "output":{"width":1920,"height":1080}
+        }, "activate":False})
+        self.request("POST", "/v1/position", {"x":1200,"y":700})
+        _, state = self.request("GET", "/v1/state")
+        self.assertEqual(state["profile"]["monitor"]["width"], 2560)
+        self.assertEqual(state["profile"]["monitor"]["height"], 1440)
+        self.assertEqual(state["position"]["display"], "capture-monitor")
+
     def test_global_clear_is_rejected(self):
         try:
             self.request("DELETE", "/v1/events")

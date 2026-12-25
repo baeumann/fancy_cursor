@@ -45,6 +45,21 @@ try:
 except ImportError:  # pragma: no cover - only available on Windows
     winsound = None
 
+# The OBS integration is optional at runtime. The event hub and companion
+# manager are pure-Python modules; obsws-python is needed only by the optional
+# companion executable, never by the main application.
+try:
+    from rubber_ring.obs_companion import OBSCompanionManager
+    from rubber_ring.profiles import ProfileStore
+    from rubber_ring.service import Handler as EventHubHandler, RuntimeState
+    OBS_INTEGRATION_IMPORT_ERROR: Exception | None = None
+except Exception as obs_import_error:  # pragma: no cover - damaged optional package
+    OBSCompanionManager = None  # type: ignore[assignment,misc]
+    ProfileStore = None  # type: ignore[assignment,misc]
+    EventHubHandler = None  # type: ignore[assignment,misc]
+    RuntimeState = None  # type: ignore[assignment,misc]
+    OBS_INTEGRATION_IMPORT_ERROR = obs_import_error
+
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -94,6 +109,10 @@ OUTLINE_OFFSETS = (
 # Local web server. It is intentionally bound to loopback only.
 API_HOST = "127.0.0.1"
 API_PORT = 8765
+OBS_HUB_PORT = 8766
+VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+VK_MBUTTON = 0x04
 
 # Persist reminders in the user's writable application-data directory.
 APP_DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "RubberRingFollower"
@@ -621,6 +640,19 @@ HTML_UI = r"""<!DOCTYPE html>
     textarea:focus { border-color: #00ffaa; box-shadow: 0 0 0 2px rgb(0 255 170 / 12%); }
     .small-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
     .small-grid label { margin-top: 10px; }
+    .obs-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+    .obs-grid .wide { grid-column: 1 / -1; }
+    .obs-check { display: flex; align-items: center; gap: 9px; margin: 12px 0 0; color: #c2c9cf; font-size: .86rem; }
+    .obs-check input { flex: 0 0 auto; width: 17px; min-height: 17px; height: 17px; margin: 0; accent-color: #00ffaa; }
+    .obs-status { display: inline-flex; align-items: center; gap: 7px; color: #aab3bb; font-size: .8rem; }
+    .obs-status::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: #89949c; }
+    .obs-status.online { color: #9fffd8; }
+    .obs-status.online::before { background: #00ffaa; box-shadow: 0 0 10px rgb(0 255 170 / 40%); }
+    .obs-status.error { color: #ff8585; }
+    .obs-status.error::before { background: #ff6565; }
+    .obs-url { margin-top: 14px; padding: 11px; border: 1px solid #394249; border-radius: 9px; background: #14191d; color: #b9ffe5; font: 12px/1.5 Consolas, monospace; overflow-wrap: anywhere; }
+    #obs-status-message { min-height: 1.4em; margin-top: 12px; color: #00ffaa; font-size: .86rem; }
+    #obs-status-message.error { color: #ff8585; }
     .help { margin: 8px 0 0; color: #9da8af; font-size: .79rem; line-height: 1.45; }
     @media (max-width: 460px) {
       body { padding: 18px 10px 36px; }
@@ -659,6 +691,47 @@ HTML_UI = r"""<!DOCTYPE html>
         <button class="secondary" id="scale-auto" type="button">Use automatic scale</button>
       </div>
       <div id="scale-status" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="card" aria-label="OBS Studio integration">
+      <div class="section-heading">
+        <h2>OBS Studio integration</h2>
+        <span class="obs-status" id="obs-connection-status">Not started</span>
+      </div>
+      <p class="subtle">Start the optional OBS Companion from here. The transparent cursor overlay is a separate OBS Browser Source and uses real alpha — no color keying required.</p>
+      <div class="obs-grid">
+        <div>
+          <label for="obs-host">OBS WebSocket host</label>
+          <input id="obs-host" type="text" value="127.0.0.1" maxlength="255" autocomplete="off">
+        </div>
+        <div>
+          <label for="obs-port">WebSocket port</label>
+          <input id="obs-port" type="number" min="1" max="65535" value="4455">
+        </div>
+        <div class="wide">
+          <label for="obs-password">WebSocket password</label>
+          <input id="obs-password" type="password" maxlength="512" placeholder="Leave blank to keep the saved password" autocomplete="new-password">
+        </div>
+        <div class="wide">
+          <label for="obs-mic-input">Microphone input filter (optional)</label>
+          <input id="obs-mic-input" type="text" maxlength="128" placeholder="Blank = watch all OBS inputs">
+        </div>
+      </div>
+      <label class="obs-check"><input id="obs-sounds" type="checkbox" checked> Play notification sounds in the OBS Browser Source</label>
+      <label class="obs-check"><input id="obs-auto-start" type="checkbox"> Start the OBS Companion automatically with Rubber Ring</label>
+      <div class="controls">
+        <button class="primary" id="obs-start" type="button">Start OBS Companion</button>
+        <button id="obs-stop" type="button" disabled>Stop</button>
+        <button class="secondary" id="obs-save" type="button">Save settings</button>
+        <button class="secondary wide" id="obs-add-source" type="button">Add / update cursor source in current OBS scene</button>
+      </div>
+      <div id="obs-status-message" role="status" aria-live="polite"></div>
+      <div class="obs-url" id="obs-overlay-url">OBS Browser Source: http://127.0.0.1:8766/obs/</div>
+      <div class="controls">
+        <button class="secondary" id="obs-copy-url" type="button">Copy Browser Source URL</button>
+        <button class="secondary" id="obs-dashboard" type="button">Open monitor / diagnostics dashboard</button>
+      </div>
+      <p class="footer">Use “Add / update cursor source” to create or refresh the transparent Browser Source in the active OBS scene. It is sized to your OBS base canvas and added as a normal scene source. Keep the background transparent; no Chroma Key filter is needed. The Companion handles stream, recording, scene and microphone events.</p>
     </section>
 
     <section class="card">
@@ -838,6 +911,16 @@ HTML_UI = r"""<!DOCTYPE html>
     const overlayScaleValue = document.getElementById('overlay-scale-value');
     const scaleMode = document.getElementById('scale-mode');
     const scaleStatus = document.getElementById('scale-status');
+    const obsStatus = document.getElementById('obs-connection-status');
+    const obsStatusMessage = document.getElementById('obs-status-message');
+    const obsHost = document.getElementById('obs-host');
+    const obsPort = document.getElementById('obs-port');
+    const obsPassword = document.getElementById('obs-password');
+    const obsMicInput = document.getElementById('obs-mic-input');
+    const obsSounds = document.getElementById('obs-sounds');
+    const obsAutoStart = document.getElementById('obs-auto-start');
+    const obsStartButton = document.getElementById('obs-start');
+    const obsStopButton = document.getElementById('obs-stop');
     let isVisible = true;
     const statusTimers = new WeakMap();
 
@@ -974,6 +1057,125 @@ HTML_UI = r"""<!DOCTYPE html>
     overlayScale.addEventListener('input', updateScaleReadout);
     overlayScale.addEventListener('change', () => applyOverlayScale(false));
     document.getElementById('scale-auto').addEventListener('click', () => applyOverlayScale(true));
+
+    function renderObsStatus(data, loadSettings = false) {
+      const hubReady = data.event_hub_running !== false;
+      const state = !hubReady ? 'unavailable' : (data.connection_status || (data.running ? 'starting' : 'stopped'));
+      const labels = {
+        connected: 'Connected', connecting: 'Connecting…', reconnecting: 'Reconnecting…',
+        stopped: 'Stopped', starting: 'Starting…', unavailable: 'Unavailable'
+      };
+      obsStatus.textContent = labels[state] || state;
+      obsStatus.dataset.state = state;
+      obsStartButton.disabled = !hubReady || Boolean(data.running);
+      obsStopButton.disabled = !data.running;
+      document.getElementById('obs-add-source').disabled = !hubReady;
+      if (data.config && loadSettings) {
+        obsHost.value = data.config.host || '127.0.0.1';
+        obsPort.value = String(data.config.port || 4455);
+        obsMicInput.value = data.config.mic_input || '';
+        obsSounds.checked = data.config.sounds !== false;
+        obsAutoStart.checked = Boolean(data.config.auto_start);
+      }
+      if (data.overlay_url) {
+        document.getElementById('obs-overlay-url').textContent = `OBS Browser Source: ${data.overlay_url}`;
+        document.getElementById('obs-copy-url').dataset.url = data.overlay_url;
+      }
+      if (!hubReady) setStatus(obsStatusMessage, 'The built-in OBS event hub could not start. Check whether port 8766 is already in use.', true);
+      else if (data.last_error) setStatus(obsStatusMessage, data.last_error, true);
+      else if (data.running && state === 'connected' && data.browser_source_active) setStatus(obsStatusMessage, 'OBS is connected and the transparent cursor source is active.');
+      else if (data.running && state === 'connected') setStatus(obsStatusMessage, 'OBS is connected. Add the Rubber Ring Cursor source to your active scene.');
+      else if (data.running) setStatus(obsStatusMessage, 'OBS Companion is running and will reconnect automatically when OBS is available.');
+      else if (!data.running && !obsStatusMessage.textContent) setStatus(obsStatusMessage, 'OBS Companion is stopped.');
+    }
+
+    function obsSettingsPayload() {
+      return {
+        host: obsHost.value.trim(),
+        port: numberValue(obsPort, 4455),
+        password: obsPassword.value,
+        mic_input: obsMicInput.value.trim(),
+        sounds: obsSounds.checked,
+        auto_start: obsAutoStart.checked
+      };
+    }
+
+    async function refreshObsStatus(loadSettings = false) {
+      try {
+        const result = await request('/obs/status');
+        renderObsStatus(result, loadSettings);
+      } catch (error) {
+        obsStatus.textContent = 'Unavailable';
+        obsStatus.dataset.state = 'unavailable';
+        obsStartButton.disabled = true;
+        obsStopButton.disabled = true;
+        document.getElementById('obs-add-source').disabled = true;
+        if (loadSettings) setStatus(obsStatusMessage, `Could not read OBS status: ${error.message}`, true);
+      }
+    }
+
+    async function saveObsSettings() {
+      try {
+        const result = await request('/obs/config', { method: 'POST', body: JSON.stringify(obsSettingsPayload()) });
+        obsPassword.value = '';
+        await refreshObsStatus(true);
+        setStatus(obsStatusMessage, 'OBS settings saved.');
+      } catch (error) {
+        setStatus(obsStatusMessage, `Could not save OBS settings: ${error.message}`, true);
+      }
+    }
+
+    document.getElementById('obs-save').addEventListener('click', saveObsSettings);
+    obsStartButton.addEventListener('click', async () => {
+      obsStartButton.disabled = true;
+      try {
+        const result = await request('/obs/start', { method: 'POST', body: JSON.stringify(obsSettingsPayload()) });
+        obsPassword.value = '';
+        renderObsStatus(result, true);
+        setStatus(obsStatusMessage, 'OBS Companion launched. Waiting for OBS WebSocket…');
+        await refreshObsStatus();
+      } catch (error) {
+        setStatus(obsStatusMessage, `Could not start OBS Companion: ${error.message}`, true);
+        await refreshObsStatus();
+      }
+    });
+    obsStopButton.addEventListener('click', async () => {
+      obsStopButton.disabled = true;
+      try {
+        const result = await request('/obs/stop', { method: 'POST', body: '{}' });
+        renderObsStatus(result);
+        setStatus(obsStatusMessage, 'OBS Companion stopped.');
+      } catch (error) {
+        setStatus(obsStatusMessage, `Could not stop OBS Companion: ${error.message}`, true);
+        await refreshObsStatus();
+      }
+    });
+    document.getElementById('obs-add-source').addEventListener('click', async () => {
+      const button = document.getElementById('obs-add-source');
+      button.disabled = true;
+      try {
+        await request('/obs/config', { method: 'POST', body: JSON.stringify(obsSettingsPayload()) });
+        obsPassword.value = '';
+        const result = await request('/obs/add-source', { method: 'POST', body: '{}' });
+        setStatus(obsStatusMessage, result.message || 'Added Rubber Ring Cursor to the current OBS scene.');
+      } catch (error) {
+        setStatus(obsStatusMessage, `Could not add the OBS cursor source: ${error.message}`, true);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    document.getElementById('obs-copy-url').addEventListener('click', async () => {
+      const url = document.getElementById('obs-copy-url').dataset.url || 'http://127.0.0.1:8766/obs/';
+      try {
+        await navigator.clipboard.writeText(url);
+        setStatus(obsStatusMessage, 'OBS Browser Source URL copied.');
+      } catch (error) {
+        setStatus(obsStatusMessage, `Could not copy the URL: ${error.message}`, true);
+      }
+    });
+    document.getElementById('obs-dashboard').addEventListener('click', () => {
+      window.open('http://127.0.0.1:8766/dashboard/', '_blank', 'noopener');
+    });
 
     async function loadVisualLayers() {
       try {
@@ -1174,6 +1376,8 @@ HTML_UI = r"""<!DOCTYPE html>
     loadAlerts();
     loadVisualLayers();
     loadOverlayScale();
+    refreshObsStatus(true);
+    setInterval(() => refreshObsStatus(false), 2500);
   </script>
 </body>
 </html>
@@ -1655,6 +1859,33 @@ class RingAPIHandler(BaseHTTPRequestHandler):
     def _queue_update(self, payload: object) -> None:
         update_queue.put(normalize_update_payload(payload))
 
+    def _obs_status(self) -> dict[str, object]:
+        manager = getattr(self.server, "obs_manager", None)
+        if manager is None:
+            return {
+                "running": False,
+                "connection_status": "unavailable",
+                "event_hub_running": bool(getattr(self.server, "event_hub_running", False)),
+                "last_error": "OBS integration could not be initialized.",
+            }
+        runtime = getattr(self.server, "event_hub_runtime", None)
+        integration_status = None
+        if runtime is not None:
+            with runtime.lock:
+                integration = runtime.integrations.get("obs-companion", {})
+                integration_status = integration.get("status") if integration else None
+        result = manager.status(integration_status=integration_status)
+        result["event_hub_running"] = bool(getattr(self.server, "event_hub_running", False))
+        result["event_hub_url"] = f"http://{API_HOST}:{OBS_HUB_PORT}"
+        if runtime is not None:
+            with runtime.lock:
+                result["browser_source"] = str(runtime.metrics.get("browser_source", "waiting"))
+            result["browser_source_active"] = runtime.browser_source_active()
+        else:
+            result["browser_source"] = "unavailable"
+            result["browser_source_active"] = False
+        return result
+
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204)
         self.send_header("Allow", "GET, POST, OPTIONS")
@@ -1670,6 +1901,9 @@ class RingAPIHandler(BaseHTTPRequestHandler):
             return
         if path == "/health":
             self._send_json(200, {"status": "ok"})
+            return
+        if path == "/obs/status":
+            self._send_json(200, self._obs_status())
             return
         if path == "/renderer":
             self._send_json(200, dict(renderer_runtime))
@@ -1744,6 +1978,43 @@ class RingAPIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+
+        if path in {"/obs/config", "/obs/start", "/obs/stop", "/obs/add-source"}:
+            manager = getattr(self.server, "obs_manager", None)
+            if manager is None:
+                self._send_json(503, {"error": "OBS integration is unavailable in this build."})
+                return
+            try:
+                payload = self._read_json() if int(self.headers.get("Content-Length", "0") or 0) else {}
+                if path == "/obs/config":
+                    config = manager.save_config(payload)
+                    self._send_json(200, {"saved": True, "config": config})
+                    return
+                if path == "/obs/add-source":
+                    if not getattr(self.server, "event_hub_running", False):
+                        raise RuntimeError("The OBS event hub is not running. Restart Rubber Ring and try again.")
+                    if payload:
+                        manager.save_config(payload)
+                    message = manager.add_browser_source()
+                    self._send_json(200, {"added": True, "message": message})
+                    return
+                if path == "/obs/start":
+                    if not getattr(self.server, "event_hub_running", False):
+                        raise RuntimeError("The OBS event hub is not running. Restart Rubber Ring and try again.")
+                    if payload:
+                        manager.save_config(payload)
+                    result = manager.start()
+                    self._send_json(202, {"started": True, **result})
+                    return
+                result = manager.stop()
+                runtime = getattr(self.server, "event_hub_runtime", None)
+                if runtime is not None:
+                    with runtime.lock:
+                        runtime.integrations["obs-companion"] = {"status": "stopped", "updated_at": time.time()}
+                self._send_json(200, {"stopped": True, **result})
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RuntimeError, OSError) as error:
+                self._send_json(400, {"error": str(error)})
+            return
 
         if path == "/scale":
             try:
@@ -2264,6 +2535,23 @@ class RubberRingFollower:
         self.get_cursor_pos = self.user32.GetCursorPos
         self.get_cursor_pos.argtypes = [ctypes.POINTER(wintypes.POINT)]
         self.get_cursor_pos.restype = wintypes.BOOL
+        self.get_async_key_state = self.user32.GetAsyncKeyState
+        self.get_async_key_state.argtypes = [ctypes.c_int]
+        self.get_async_key_state.restype = ctypes.c_short
+
+        self.event_hub_server: ThreadingHTTPServer | None = None
+        self.event_hub_thread: threading.Thread | None = None
+        self.event_hub_runtime = None
+        self.obs_manager = None
+        self.obs_auto_start_timer: threading.Timer | None = None
+        if OBSCompanionManager is not None:
+            try:
+                self.obs_manager = OBSCompanionManager(
+                    APP_DATA_DIR / "obs_companion.json",
+                    Path(sys.argv[0]).resolve().parent,
+                )
+            except Exception as error:
+                self._write_renderer_log(f"OBS Companion manager unavailable: {error}")
 
         self.current_text = DEFAULT_TEXT
         self.current_color = DEFAULT_COLOR
@@ -2306,8 +2594,17 @@ class RubberRingFollower:
         self._rebuild_ring()
         self._rebuild_horizontal_text()
         self._rebuild_pixel_map()
+        self._start_event_hub()
         self._start_api_server()
         self.scheduler.start()
+        if self.obs_manager is not None:
+            try:
+                if self.obs_manager.load_config().get("auto_start"):
+                    self.obs_auto_start_timer = threading.Timer(1.2, self._auto_start_obs_companion)
+                    self.obs_auto_start_timer.daemon = True
+                    self.obs_auto_start_timer.start()
+            except Exception as error:
+                self._write_renderer_log(f"Could not schedule OBS Companion auto-start: {error}")
 
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.animate()
@@ -2657,16 +2954,107 @@ class RubberRingFollower:
             # A failed forced repaint must never interrupt the animation loop.
             pass
 
+    def _start_event_hub(self) -> None:
+        # Start the transparent OBS source/API inside the desktop app.
+        if RuntimeState is None or ProfileStore is None or EventHubHandler is None:
+            self._write_renderer_log(f"OBS event hub unavailable: {OBS_INTEGRATION_IMPORT_ERROR!r}")
+            return
+        profile_path = APP_DATA_DIR / "obs_profiles.json"
+        try:
+            had_profile_file = profile_path.exists()
+            profiles = ProfileStore(profile_path)
+            if not had_profile_file:
+                profiles.update({
+                    "profile_id": "primary",
+                    "settings": {
+                        "name": "Virtual desktop",
+                        "monitor": {
+                            "x": self.screen_left, "y": self.screen_top,
+                            "width": self.screen_width, "height": self.screen_height,
+                        },
+                        "output": {"width": self.screen_width, "height": self.screen_height},
+                    },
+                })
+            runtime = RuntimeState(profiles)
+            server = ThreadingHTTPServer((API_HOST, OBS_HUB_PORT), EventHubHandler)
+            server.runtime = runtime  # type: ignore[attr-defined]
+            server.daemon_threads = True
+            thread = threading.Thread(
+                target=server.serve_forever,
+                name="RubberRingOBSEventHub",
+                daemon=True,
+            )
+            thread.start()
+            self.event_hub_server = server
+            self.event_hub_thread = thread
+            self.event_hub_runtime = runtime
+            self._write_renderer_log(f"OBS event hub listening on http://{API_HOST}:{OBS_HUB_PORT}")
+        except OSError as error:
+            if "runtime" in locals():
+                try:
+                    runtime._udp.close()
+                except OSError:
+                    pass
+            self._write_renderer_log(
+                f"OBS event hub could not bind to port {OBS_HUB_PORT}: {error}. "
+                "Close any separately running Rubber Ring event-hub process."
+            )
+        except Exception as error:
+            if "runtime" in locals():
+                try:
+                    runtime._udp.close()
+                except OSError:
+                    pass
+            self._write_renderer_log(f"OBS event hub startup failed: {type(error).__name__}: {error}")
+
+    def _auto_start_obs_companion(self) -> None:
+        # Launch OBS Companion without blocking the Tk animation thread.
+        manager = self.obs_manager
+        if manager is None or self.is_closing:
+            return
+        try:
+            manager.start()
+        except Exception as error:
+            self._write_renderer_log(f"OBS Companion auto-start failed: {type(error).__name__}: {error}")
+
+    def _obs_mouse_buttons(self) -> list[str]:
+        buttons = []
+        for name, virtual_key in (("left", VK_LBUTTON), ("right", VK_RBUTTON), ("middle", VK_MBUTTON)):
+            try:
+                if int(self.get_async_key_state(virtual_key)) & 0x8000:
+                    buttons.append(name)
+            except (AttributeError, OSError, TypeError, ValueError):
+                break
+        return buttons
+
+    def _publish_obs_cursor(self, x: float, y: float) -> None:
+        runtime = self.event_hub_runtime
+        if runtime is None or not runtime.browser_source_active():
+            return
+        # _get_cursor_position returns coordinates relative to the virtual
+        # desktop origin. Profiles use Windows' absolute physical coordinates.
+        runtime.set_position({
+            "x": x + self.screen_left,
+            "y": y + self.screen_top,
+            "display": "virtual-desktop",
+            "buttons": self._obs_mouse_buttons(),
+        })
+
     def _start_api_server(self) -> None:
         try:
             self.http_server = RingHTTPServer((API_HOST, API_PORT), RingAPIHandler)
         except OSError as error:
+            self._stop_event_hub()
             self.root.destroy()
             raise OSError(
                 f"Could not start the local control server on port {API_PORT}. "
                 "Close the other application using this port and try again. "
                 f"Details: {error}"
             ) from error
+
+        self.http_server.obs_manager = self.obs_manager  # type: ignore[attr-defined]
+        self.http_server.event_hub_runtime = self.event_hub_runtime  # type: ignore[attr-defined]
+        self.http_server.event_hub_running = self.event_hub_server is not None  # type: ignore[attr-defined]
 
         self.server_thread = threading.Thread(
             target=self.http_server.serve_forever,
@@ -2681,6 +3069,24 @@ class RubberRingFollower:
         self.browser_open_timer = threading.Timer(0.8, self._open_control_panel)
         self.browser_open_timer.daemon = True
         self.browser_open_timer.start()
+
+    def _stop_event_hub(self) -> None:
+        server = self.event_hub_server
+        self.event_hub_server = None
+        if server is not None:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception as error:
+                self._write_renderer_log(f"OBS event hub shutdown warning: {error}")
+        runtime = self.event_hub_runtime
+        self.event_hub_runtime = None
+        if runtime is not None:
+            try:
+                runtime._udp.close()
+            except OSError:
+                pass
+        self.event_hub_thread = None
 
     def _open_control_panel(self) -> None:
         """Open the local control panel in the user's default browser."""
@@ -3536,12 +3942,23 @@ class RubberRingFollower:
             self.renderer_name == "opengl"
             and getattr(self.canvas, "has_active_particles", False)
         )
+        obs_source_active = bool(
+            self.event_hub_runtime is not None and self.event_hub_runtime.browser_source_active()
+        )
         if not (ring_active or horizontal_active or pixel_map_active or visualizer_active or chat_active or particle_active):
-            self._render_overlay_frame()
-            self.root.after(100, self.animate)
+            if obs_source_active:
+                mouse_x, mouse_y = self._get_cursor_position()
+                self._publish_obs_cursor(mouse_x, mouse_y)
+                self._render_overlay_frame()
+                self.root.after(16, self.animate)
+            else:
+                self._render_overlay_frame()
+                self.root.after(100, self.animate)
             return
 
         mouse_x, mouse_y = self._get_cursor_position()
+        if obs_source_active:
+            self._publish_obs_cursor(mouse_x, mouse_y)
         self.animation_phase += 0.075
         total_energy = 0.0
 
@@ -3598,6 +4015,14 @@ class RubberRingFollower:
         if self.browser_open_timer is not None:
             self.browser_open_timer.cancel()
             self.browser_open_timer = None
+        if self.obs_auto_start_timer is not None:
+            self.obs_auto_start_timer.cancel()
+            self.obs_auto_start_timer = None
+        if self.obs_manager is not None:
+            try:
+                self.obs_manager.close()
+            except Exception as error:
+                self._write_renderer_log(f"OBS Companion shutdown warning: {error}")
         self.scheduler.stop()
         self.sound_player.stop()
         with _chat_lock:
@@ -3625,6 +4050,7 @@ class RubberRingFollower:
             self.http_server.shutdown()
             self.http_server.server_close()
             self.http_server = None
+        self._stop_event_hub()
         if self.renderer_name == "opengl" and self.canvas is not None:
             try:
                 self.canvas.close()

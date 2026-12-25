@@ -518,9 +518,114 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-obs-companion:
+    name: OBS Companion - ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: windows
+            label: Windows x64
+            artifact: RubberRingOBSCompanion-windows
+          - runner: macos-latest
+            platform: macos
+            label: macOS
+            artifact: RubberRingOBSCompanion-macos
+          - runner: ubuntu-24.04
+            platform: linux
+            label: Linux x64
+            artifact: RubberRingOBSCompanion-linux
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install OBS Companion build dependencies
+        run: python -m pip install "nuitka==4.4.4" zstandard "obsws-python==1.8.0"
+
+      - name: Install Linux compiler dependencies
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          # The hosted Ubuntu image can include an optional Microsoft apt feed.
+          # OBS Companion does not use it, so disable it before apt update.
+          for source_file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [[ -f "$source_file" ]] || continue
+            if grep -qi 'packages.microsoft.com' "$source_file"; then
+              echo "Disabling optional Microsoft apt source: $source_file"
+              sudo mv "$source_file" "${source_file}.disabled"
+            fi
+          done
+          if [[ -f /etc/apt/sources.list ]] && grep -qi 'packages.microsoft.com' /etc/apt/sources.list; then
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::https::Timeout=30
+          sudo apt-get install -y --no-install-recommends build-essential patchelf
+
+      - name: Build OBS Companion
+        run: python build_rubber_ring.py --obs-companion --skip-install --version 1.0.0.0
+
+      - name: Package companion and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p package
+          case "${{ matrix.platform }}" in
+            windows)
+              source="dist/obs-companion/RubberRingOBSCompanion.exe"
+              test -s "$source"
+              python -c "import pathlib,struct,sys; p=pathlib.Path(sys.argv[1]); d=p.read_bytes(); assert d[:2] == b'MZ'; o=struct.unpack_from('<I',d,0x3c)[0]; assert d[o:o+4] == b'PE\0\0'; print('Verified OBS companion PE executable:', len(d), 'bytes')" "$source"
+              cp "$source" "package/RubberRingOBSCompanion-windows-${{ runner.arch }}.exe"
+              ;;
+            macos)
+              source="dist/obs-companion/RubberRingOBSCompanion.bin"
+              test -s "$source"
+              cp "$source" "package/RubberRingOBSCompanion-macos-${{ runner.arch }}"
+              chmod +x "package/RubberRingOBSCompanion-macos-${{ runner.arch }}"
+              ditto -c -k --sequesterRsrc --keepParent                 "package/RubberRingOBSCompanion-macos-${{ runner.arch }}"                 "package/RubberRingOBSCompanion-macos-${{ runner.arch }}.zip"
+              rm "package/RubberRingOBSCompanion-macos-${{ runner.arch }}"
+              ;;
+            linux)
+              source="dist/obs-companion/RubberRingOBSCompanion.bin"
+              test -s "$source"
+              cp "$source" "package/RubberRingOBSCompanion-linux-${{ runner.arch }}"
+              chmod +x "package/RubberRingOBSCompanion-linux-${{ runner.arch }}"
+              tar -czf "package/RubberRingOBSCompanion-linux-${{ runner.arch }}.tar.gz"                 -C package "RubberRingOBSCompanion-linux-${{ runner.arch }}"
+              rm "package/RubberRingOBSCompanion-linux-${{ runner.arch }}"
+              ;;
+          esac
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          for path in sorted(Path('package').iterdir()):
+              if path.is_file():
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  path.with_suffix(path.suffix + '.sha256').write_text(
+                      f'{digest}  {path.name}\n', encoding='utf-8')
+                  print(f'{digest}  {path.name}')
+          PY
+          ls -lah package
+
+      - name: Upload OBS Companion artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}-${{ runner.arch }}
+          path: package/
+          if-no-files-found: error
+          retention-days: 14
+
   publish-release:
     name: Publish GitHub Release with binaries
-    needs: [build, build-twitch-addon, build-twitch-chat-addon, build-audio-visualizer]
+    needs: [build, build-twitch-addon, build-twitch-chat-addon, build-audio-visualizer, build-obs-companion]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -541,6 +646,14 @@ jobs:
           pattern: RubberRing*
           path: release-assets
           merge-multiple: true
+
+      - name: Generate version and build metadata
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python tools/generate_build_info.py --version "$TAG" --output release-assets/BUILD_INFO.json
+
+      - name: Validate every required release artifact before publishing
+        run: python tools/validate_release.py --dir release-assets --platform all
 
       - name: Create or update release and attach binaries
         shell: bash

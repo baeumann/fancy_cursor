@@ -25,8 +25,9 @@ class RuntimeState:
         self.profiles = profiles
         self.lock = threading.RLock()
         self.position = {"x": 0.0, "y": 0.0, "display": "primary", "buttons": [], "updated_at": 0.0}
-        self.metrics = {"requests": 0, "browser_fps": None, "browser_source": "waiting", "renderer_mode": "waiting",
-                        "gpu_device": "not reported", "last_error": None, "last_error_at": None}
+        self.metrics = {"requests": 0, "browser_fps": None, "browser_source": "waiting", "browser_source_last_seen": 0.0,
+                        "renderer_mode": "waiting", "gpu_device": "not reported", "last_error": None,
+                        "last_error_at": None}
         self.integrations: dict[str, dict[str, Any]] = {}
         self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
@@ -39,17 +40,20 @@ class RuntimeState:
         if not resolved_id:
             # Select a configured profile from the virtual-desktop bounds. Prefer
             # the current profile when displays overlap (for example mirrored screens).
-            candidates = []
+            candidates: list[tuple[float, str]] = []
             for candidate_id, profile in profiles["profiles"].items():
                 monitor = profile.get("monitor", {})
                 left, top = float(monitor.get("x", 0)), float(monitor.get("y", 0))
                 width, height = float(monitor.get("width", 0)), float(monitor.get("height", 0))
-                if left <= x < left + width and top <= y < top + height:
-                    candidates.append(candidate_id)
-            if active_id in candidates:
-                resolved_id = active_id
-            elif candidates:
-                resolved_id = candidates[0]
+                if width > 0 and height > 0 and left <= x < left + width and top <= y < top + height:
+                    # Prefer the most specific display rectangle over a broad
+                    # virtual-desktop profile. Within equally specific overlap
+                    # (for example mirrored displays), keep the active profile.
+                    candidates.append((width * height, candidate_id))
+            if candidates:
+                smallest_area = min(area for area, _ in candidates)
+                most_specific = [candidate_id for area, candidate_id in candidates if area == smallest_area]
+                resolved_id = active_id if active_id in most_specific else most_specific[0]
         if resolved_id and resolved_id != active_id:
             self.profiles.activate(resolved_id)
         buttons = payload.get("buttons", [])
@@ -64,6 +68,11 @@ class RuntimeState:
             self._udp.sendto(f"{x:.3f},{y:.3f}".encode("ascii"), ("127.0.0.1", 8767))
         except OSError:
             pass
+
+    def browser_source_active(self, max_age: float = 2.5) -> bool:
+        with self.lock:
+            last_seen = float(self.metrics.get("browser_source_last_seen", 0.0) or 0.0)
+        return last_seen > 0 and (time.time() - last_seen) <= max_age
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -127,6 +136,15 @@ class Handler(BaseHTTPRequestHandler):
             self._static("overlay-script.js", "application/javascript; charset=utf-8")
         elif path in ("/dashboard", "/dashboard/"):
             self._static("dashboard.html", "text/html; charset=utf-8")
+        elif path == "/v1/source/state":
+            # This endpoint is polled only by the OBS Browser Source. Its
+            # heartbeat lets the desktop app lower its idle rate when OBS is
+            # not actually consuming cursor frames.
+            with self.state.lock:
+                self.state.metrics["browser_source_last_seen"] = time.time()
+                if self.state.metrics.get("browser_source") == "waiting":
+                    self.state.metrics["browser_source"] = "connected"
+            self._json(200, self.state.snapshot())
         elif path == "/v1/state":
             self._json(200, self.state.snapshot())
         elif path == "/v1/health":
@@ -171,6 +189,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.state.metrics["browser_fps"] = max(0, min(float(payload["fps"]), 1000))
                     if "browser_source" in payload:
                         self.state.metrics["browser_source"] = str(payload["browser_source"])[:40]
+                        self.state.metrics["browser_source_last_seen"] = time.time()
                     if "renderer_mode" in payload:
                         self.state.metrics["renderer_mode"] = str(payload["renderer_mode"])[:40]
                     if "gpu_device" in payload:

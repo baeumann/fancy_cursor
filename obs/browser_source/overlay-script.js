@@ -111,11 +111,11 @@
   function post(path,body){return fetch(API+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),keepalive:true}).catch(()=>{});}
   async function poll(){
     if(pollBusy)return;pollBusy=true;
-    try{const response=await fetch(API+'/state',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);state=await response.json();status.textContent=gpuActive?'Rubber Ring · GPU renderer':'Rubber Ring · Canvas fallback';}
+    try{const response=await fetch(API+'/source/state',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);state=await response.json();status.textContent=gpuActive?'Rubber Ring · GPU renderer':'Rubber Ring · Canvas fallback';}
     catch(e){status.textContent='Rubber Ring disconnected';}
     finally{pollBusy=false;}
   }
-  async function pollLoop(){await poll();setTimeout(pollLoop,35);}pollLoop();
+  async function pollLoop(){await poll();setTimeout(pollLoop,16);}pollLoop();
   function mapCursor(){
     if(!state)return;
     const p=state.position||{},profile=state.profile||{},m=profile.monitor||{x:0,y:0,width:1920,height:1080},out=profile.output||{width:innerWidth,height:innerHeight};
@@ -210,5 +210,6 @@
     if(now-lastHeartbeat>5000){lastHeartbeat=now;post('/diagnostics',{fps:Number(fps.toFixed(1)),browser_source:gpuActive?'connected-gpu':'connected-canvas'});}
     requestAnimationFrame(draw);
   }
+  post('/diagnostics',{browser_source:gpuActive?'connected-gpu':'connected-canvas'});
   requestAnimationFrame(draw);
 })();
