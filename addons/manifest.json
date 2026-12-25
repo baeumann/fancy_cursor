@@ -1,0 +1,177 @@
+{
+  "schema_version": 1,
+  "addons": [
+    {
+      "id": "obs-companion",
+      "name": "OBS Studio Companion",
+      "description": "Connects to OBS and sends stream, recording, scene and microphone events to Rubber Ring. The transparent Browser Source is served by the main Rubber Ring app.",
+      "binary": "obs-companion/RubberRingOBSCompanion.exe",
+      "binary_unix": "obs-companion/RubberRingOBSCompanion.bin",
+      "source": "obs/companion.py",
+      "legacy_folder": "obs-companion",
+      "auto_start": false,
+      "hide_console": true,
+      "pass_config": true,
+      "settings": [
+        {
+          "key": "host",
+          "label": "OBS WebSocket host",
+          "type": "text",
+          "default": "127.0.0.1",
+          "max_length": 255
+        },
+        {
+          "key": "port",
+          "label": "WebSocket port",
+          "type": "number",
+          "default": 4455,
+          "min": 1,
+          "max": 65535,
+          "step": 1
+        },
+        {
+          "key": "password",
+          "label": "WebSocket password",
+          "type": "password",
+          "default": "",
+          "secret": true
+        },
+        {
+          "key": "mic_input",
+          "label": "Microphone input filter (optional)",
+          "type": "text",
+          "default": "",
+          "max_length": 128
+        },
+        {
+          "key": "duration",
+          "label": "Notification duration (seconds)",
+          "type": "number",
+          "default": 5,
+          "min": 0.5,
+          "max": 60,
+          "step": 0.5
+        },
+        {
+          "key": "sounds",
+          "label": "Play notification sounds",
+          "type": "checkbox",
+          "default": true
+        },
+        {
+          "key": "event_styles",
+          "label": "Advanced event styling (JSON)",
+          "type": "json",
+          "default": {},
+          "wide": true
+        },
+        {
+          "key": "notify_streaming",
+          "label": "Streaming start, stop and error notifications",
+          "type": "checkbox",
+          "default": true
+        },
+        {
+          "key": "notify_recording",
+          "label": "Recording start and stop notifications",
+          "type": "checkbox",
+          "default": true
+        },
+        {
+          "key": "notify_scene_changes",
+          "label": "Scene change notifications",
+          "type": "checkbox",
+          "default": true
+        },
+        {
+          "key": "notify_microphone",
+          "label": "Microphone mute and unmute notifications",
+          "type": "checkbox",
+          "default": true
+        },
+        {
+          "key": "notify_replay_saves",
+          "label": "Replay buffer saved notifications",
+          "type": "checkbox",
+          "default": true
+        }
+      ],
+      "actions": [
+        {
+          "id": "add-source",
+          "label": "Add / update transparent cursor source",
+          "description": "Adds the Rubber Ring Browser Source to the active OBS scene. No chroma key is needed.",
+          "args": [
+            "--add-source"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "scheduler",
+      "name": "Reminder Scheduler",
+      "description": "Runs reminder checks as a separate add-on. The reminder editor stays in the main Rubber Ring control panel.",
+      "binary": "scheduler-addon/RubberRingScheduler.exe",
+      "binary_unix": "scheduler-addon/RubberRingScheduler.bin",
+      "source": "scheduler_addon.py",
+      "legacy_folder": "scheduler-addon",
+      "auto_start": true,
+      "hide_console": true,
+      "pass_config": true,
+      "settings": [
+        {
+          "key": "poll_interval",
+          "label": "Check interval (seconds)",
+          "type": "number",
+          "default": 1.0,
+          "min": 0.25,
+          "max": 10,
+          "step": 0.25
+        }
+      ],
+      "actions": []
+    },
+    {
+      "id": "audio-visualizer",
+      "name": "Audio Visualizer",
+      "description": "Optional audio spectrum visualizer for the cursor overlay.",
+      "binary": "audio-visualizer/RubberRingAudioVisualizer.exe",
+      "binary_unix": "audio-visualizer/RubberRingAudioVisualizer.bin",
+      "source": "audio_visualizer.py",
+      "legacy_folder": "audio-visualizer",
+      "auto_start": false,
+      "hide_console": false,
+      "pass_config": false,
+      "settings": [],
+      "actions": []
+    },
+    {
+      "id": "twitch-alerts",
+      "name": "Twitch Alerts",
+      "description": "Connects Twitch EventSub alerts to Rubber Ring.",
+      "binary": "twitch-addon/RubberRingTwitchAddon.exe",
+      "binary_unix": "twitch-addon/RubberRingTwitchAddon.bin",
+      "source": "twitch_auth.py",
+      "legacy_folder": "twitch-addon",
+      "auto_start": false,
+      "hide_console": false,
+      "pass_config": false,
+      "settings": [],
+      "actions": []
+    },
+    {
+      "id": "twitch-chat",
+      "name": "Twitch Chat Overlay",
+      "description": "Optional Twitch chat bubbles beside the cursor. This is independent of Twitch Alerts.",
+      "binary": "twitch-chat-addon/RubberRingTwitchChat.exe",
+      "binary_unix": "twitch-chat-addon/RubberRingTwitchChat.bin",
+      "source": "twitch_chat_overlay.py",
+      "legacy_folder": "twitch-chat-addon",
+      "auto_start": false,
+      "hide_console": false,
+      "pass_config": false,
+      "settings": [],
+      "actions": []
+    }
+  ]
+}

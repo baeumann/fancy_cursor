@@ -8,7 +8,8 @@
       "RubberRingTwitchAddon-windows-X64.exe",
       "RubberRingTwitchChat-windows-X64.exe",
       "RubberRingAudioVisualizer-windows-X64.exe",
-      "RubberRingOBSCompanion-windows-X64.exe"
+      "RubberRingOBSCompanion-windows-X64.exe",
+      "RubberRingScheduler-windows-X64.exe"
     ],
     "linux-x64": [
       "BUILD_INFO.json",
@@ -16,7 +17,8 @@
       "RubberRingTwitchAddon-linux-X64.tar.gz",
       "RubberRingTwitchChat-linux-X64.tar.gz",
       "RubberRingAudioVisualizer-linux-X64.tar.gz",
-      "RubberRingOBSCompanion-linux-X64.tar.gz"
+      "RubberRingOBSCompanion-linux-X64.tar.gz",
+      "RubberRingScheduler-linux-X64.tar.gz"
     ],
     "macos-arm64": [
       "BUILD_INFO.json",
@@ -24,7 +26,8 @@
       "RubberRingTwitchAddon-macos-ARM64.zip",
       "RubberRingTwitchChat-macos-ARM64.zip",
       "RubberRingAudioVisualizer-macos-ARM64.zip",
-      "RubberRingOBSCompanion-macos-ARM64.zip"
+      "RubberRingOBSCompanion-macos-ARM64.zip",
+      "RubberRingScheduler-macos-ARM64.zip"
     ]
   },
   "policy": {

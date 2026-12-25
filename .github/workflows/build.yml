@@ -623,9 +623,115 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-scheduler-addon:
+    name: Reminder Scheduler - ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: windows
+            label: Windows x64
+            artifact: RubberRingScheduler-windows
+          - runner: macos-latest
+            platform: macos
+            label: macOS
+            artifact: RubberRingScheduler-macos
+          - runner: ubuntu-24.04
+            platform: linux
+            label: Linux x64
+            artifact: RubberRingScheduler-linux
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux compiler dependencies
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          # Avoid an unrelated optional Microsoft apt feed blocking Ubuntu packages.
+          for source_file in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [[ -f "$source_file" ]] || continue
+            if grep -qi 'packages.microsoft.com' "$source_file"; then
+              sudo mv "$source_file" "${source_file}.disabled"
+            fi
+          done
+          if [[ -f /etc/apt/sources.list ]] && grep -qi 'packages.microsoft.com' /etc/apt/sources.list; then
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::https::Timeout=30
+          sudo apt-get install -y --no-install-recommends build-essential patchelf
+
+      - name: Install scheduler build dependencies
+        run: python -m pip install "nuitka==4.4.4" zstandard
+
+      - name: Build Reminder Scheduler
+        run: python build_rubber_ring.py --scheduler --skip-install --version 1.0.0.0
+
+      - name: Package scheduler executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p package
+          case "${{ matrix.platform }}" in
+            windows)
+              source="dist/scheduler-addon/RubberRingScheduler.exe"
+              test -s "$source"
+              python -c "import pathlib,struct,sys; p=pathlib.Path(sys.argv[1]); d=p.read_bytes(); assert d[:2] == b'MZ'; o=struct.unpack_from('<I',d,0x3c)[0]; assert d[o:o+4] == b'PE\0\0'; print('Verified scheduler PE executable:', len(d), 'bytes')" "$source"
+              cp "$source" "package/RubberRingScheduler-windows-${{ runner.arch }}.exe"
+              ;;
+            macos)
+              source="dist/scheduler-addon/RubberRingScheduler.bin"
+              test -s "$source"
+              cp "$source" "package/RubberRingScheduler-macos-${{ runner.arch }}"
+              chmod +x "package/RubberRingScheduler-macos-${{ runner.arch }}"
+              ditto -c -k --sequesterRsrc --keepParent \
+                "package/RubberRingScheduler-macos-${{ runner.arch }}" \
+                "package/RubberRingScheduler-macos-${{ runner.arch }}.zip"
+              rm "package/RubberRingScheduler-macos-${{ runner.arch }}"
+              ;;
+            linux)
+              source="dist/scheduler-addon/RubberRingScheduler.bin"
+              test -s "$source"
+              cp "$source" "package/RubberRingScheduler-linux-${{ runner.arch }}"
+              chmod +x "package/RubberRingScheduler-linux-${{ runner.arch }}"
+              tar -czf "package/RubberRingScheduler-linux-${{ runner.arch }}.tar.gz" \
+                -C package "RubberRingScheduler-linux-${{ runner.arch }}"
+              rm "package/RubberRingScheduler-linux-${{ runner.arch }}"
+              ;;
+          esac
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          for path in sorted(Path('package').iterdir()):
+              if path.is_file():
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  path.with_suffix(path.suffix + '.sha256').write_text(
+                      f'{digest}  {path.name}\n', encoding='utf-8')
+                  print(f'{digest}  {path.name}')
+          PY
+          ls -lah package
+
+      - name: Upload scheduler artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}-${{ runner.arch }}
+          path: package/
+          if-no-files-found: error
+          retention-days: 14
+
   publish-release:
     name: Publish GitHub Release with binaries
-    needs: [build, build-twitch-addon, build-twitch-chat-addon, build-audio-visualizer, build-obs-companion]
+    needs: [build, build-twitch-addon, build-twitch-chat-addon, build-audio-visualizer, build-obs-companion, build-scheduler-addon]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

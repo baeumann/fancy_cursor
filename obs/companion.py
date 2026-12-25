@@ -1,13 +1,15 @@
 """OBS WebSocket v5 event bridge for Rubber Ring notifications.
 
-The companion runs as a separate optional process. It reconnects when OBS is
-closed/restarted and sends the resulting events to Rubber Ring's loopback hub.
+The companion runs as a separate optional add-on process. It reconnects when
+OBS is closed/restarted and sends events to the main Rubber Ring local API.
+The transparent Browser Source is served by that same base application.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
 import sys
 import threading
@@ -19,13 +21,13 @@ import obsws_python as obs
 
 LOG = logging.getLogger("rubber-ring-obs")
 DEFAULTS = {
-    "host": "127.0.0.1", "port": 4455, "password": "", "event_hub": "http://127.0.0.1:8766",
+    "host": "127.0.0.1", "port": 4455, "password": "", "api_url": "http://127.0.0.1:8765",
     "source_id": "obs-companion", "enabled": {
         "stream_started": True, "stream_stopped": True, "recording_started": True,
         "recording_stopped": True, "scene_changed": True, "mic_muted": True,
         "mic_unmuted": True, "replay_saved": True, "stream_error": True,
     },
-    "duration": 5, "sounds": True, "mic_input": "", "auto_start": False,
+    "duration": 5, "sounds": True, "mic_input": "",
     "event_styles": {
         "stream_started": {"priority": "high", "duration": 8, "color": "#9b59ff", "sound": "success"},
         "stream_stopped": {"priority": "critical", "duration": 5, "color": "#777b8f", "sound": "notification"},
@@ -49,8 +51,8 @@ def load_config(path: Path) -> dict:
             cfg = {**DEFAULTS, **user}
             cfg["enabled"] = {**DEFAULTS["enabled"], **user.get("enabled", {})}
             cfg["event_styles"] = {**DEFAULTS["event_styles"], **user.get("event_styles", {})}
-            # The event hub is deliberately local-only.
-            cfg["event_hub"] = "http://127.0.0.1:8766"
+            # The base Rubber Ring app owns the only HTTP listener.
+            cfg["api_url"] = "http://127.0.0.1:8765"
             return cfg
         except (ValueError, OSError) as exc:
             LOG.warning("Config is invalid; using defaults: %s", exc)
@@ -64,9 +66,26 @@ def _post_json(url: str, payload: dict, timeout: float = 1.5) -> None:
         response.read()
 
 
+def apply_manifest_settings(cfg: dict) -> dict:
+    """Map flat settings from the base Add-ons panel to OBS event config."""
+    enabled = cfg.setdefault("enabled", {})
+    groups = {
+        "notify_streaming": ("stream_started", "stream_stopped", "stream_error"),
+        "notify_recording": ("recording_started", "recording_stopped"),
+        "notify_scene_changes": ("scene_changed",),
+        "notify_microphone": ("mic_muted", "mic_unmuted"),
+        "notify_replay_saves": ("replay_saved",),
+    }
+    for setting_key, event_names in groups.items():
+        if setting_key in cfg:
+            for event_name in event_names:
+                enabled[event_name] = bool(cfg[setting_key])
+    return cfg
+
+
 def set_integration(cfg: dict, status: str) -> None:
     try:
-        _post_json(cfg["event_hub"].rstrip("/") + "/v1/integrations",
+        _post_json(cfg["api_url"].rstrip("/") + "/v1/integrations",
                    {"integration_id": "obs-companion", "status": status})
     except (URLError, TimeoutError, OSError) as exc:
         LOG.debug("Could not update companion status (%s): %s", status, exc)
@@ -90,7 +109,7 @@ def emit(cfg: dict, event: str, priority: str, text: str, sound: str | None = No
     if style.get("color"):
         payload["color"] = style["color"]
     try:
-        _post_json(cfg["event_hub"].rstrip("/") + "/v1/events", payload)
+        _post_json(cfg["api_url"].rstrip("/") + "/v1/events", payload)
     except (URLError, TimeoutError, OSError) as exc:
         LOG.warning("Could not send OBS event to Rubber Ring: %s", exc)
 
@@ -178,7 +197,7 @@ def add_browser_source(cfg: dict) -> str:
 
         source_name = "Rubber Ring Cursor"
         source_settings = {
-            "url": str(cfg.get("event_hub", "http://127.0.0.1:8766")).rstrip("/") + "/obs/",
+            "url": str(cfg.get("api_url", "http://127.0.0.1:8765")).rstrip("/") + "/obs/",
             "width": width,
             "height": height,
             "fps": 60,
@@ -336,6 +355,7 @@ def run_forever(cfg: dict, stop_event: threading.Event | None = None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Rubber Ring OBS Companion")
+    parser.add_argument("--api-url", default=os.getenv("RUBBER_RING_BASE_URL", "http://127.0.0.1:8765"))
     parser.add_argument("--config", default=str(Path.home() / ".rubber_ring" / "obs_companion.json"))
     parser.add_argument("--log-file", default=str(Path.home() / ".rubber_ring" / "obs_companion.log"))
     parser.add_argument("--verbose", action="store_true")
@@ -354,6 +374,10 @@ def main() -> None:
     config_path = Path(args.config)
     config_path.parent.mkdir(parents=True, exist_ok=True)
     cfg = load_config(config_path)
+    cfg["api_url"] = args.api_url.rstrip("/")
+    # The base Add-ons panel stores individual checkbox settings; convert
+    # them into the nested event map used by this companion.
+    apply_manifest_settings(cfg)
     if args.add_source:
         try:
             message = add_browser_source(cfg)

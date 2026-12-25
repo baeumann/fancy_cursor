@@ -1,16 +1,11 @@
-"""Tests for the OBS add-on manager and WebSocket source provisioning."""
+"""OBS Companion uses the base app API and Browser Source, not another hub."""
 from __future__ import annotations
 
 import importlib.util
-import subprocess
 import sys
-import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
-
-from rubber_ring.obs_companion import OBSCompanionManager
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPANION_SCRIPT = ROOT / "obs" / "companion.py"
@@ -19,6 +14,7 @@ COMPANION_SCRIPT = ROOT / "obs" / "companion.py"
 def load_companion_with_fake_obs(fake_client_factory):
     fake_obs = types.ModuleType("obsws_python")
     fake_obs.ReqClient = fake_client_factory
+    fake_obs.EventClient = fake_client_factory
     fake_obs.Subs = types.SimpleNamespace(LOW_VOLUME=15)
     old_module = sys.modules.get("obsws_python")
     sys.modules["obsws_python"] = fake_obs
@@ -35,49 +31,8 @@ def load_companion_with_fake_obs(fake_client_factory):
             sys.modules["obsws_python"] = old_module
 
 
-class OBSCompanionManagerTests(unittest.TestCase):
-    def test_password_is_preserved_when_ui_submits_blank_and_never_returned(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            manager = OBSCompanionManager(Path(tmp) / "obs.json", ROOT)
-            manager.save_config({"password": "local-secret", "host": "127.0.0.1"})
-            public = manager.save_config({"password": "", "port": 4455})
-            stored = manager.load_config()
-            self.assertEqual(stored["password"], "local-secret")
-            self.assertTrue(public["password_set"])
-            self.assertNotIn("password", public)
-
-    def test_rejects_invalid_port(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            manager = OBSCompanionManager(Path(tmp) / "obs.json", ROOT)
-            with self.assertRaisesRegex(ValueError, "between 1 and 65535"):
-                manager.save_config({"port": 70000})
-
-    def test_finds_local_non_windows_companion_bin(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            companion_dir = root / "dist" / "obs-companion"
-            companion_dir.mkdir(parents=True)
-            executable = companion_dir / "RubberRingOBSCompanion.bin"
-            executable.write_bytes(b"not-a-real-executable")
-            manager = OBSCompanionManager(root / "user" / "obs.json", root)
-            with patch("rubber_ring.obs_companion.os.name", "posix"):
-                found = manager._companion_executable()
-            self.assertEqual(found, executable)
-
-    def test_add_browser_source_uses_companion_one_shot_command(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            manager = OBSCompanionManager(Path(tmp) / "obs.json", ROOT)
-            with patch.object(manager, "_command", return_value=["companion"]), patch(
-                "rubber_ring.obs_companion.subprocess.run",
-                return_value=subprocess.CompletedProcess(["companion"], 0, stdout="ok"),
-            ) as run:
-                message = manager.add_browser_source()
-            self.assertIn("Rubber Ring Cursor", message)
-            self.assertEqual(run.call_args.args[0], ["companion", "--add-source"])
-
-
 class OBSBrowserSourceProvisioningTests(unittest.TestCase):
-    def test_creates_transparent_browser_source_for_active_scene_canvas(self):
+    def test_creates_transparent_source_using_the_base_apps_single_server(self):
         calls = []
 
         class FakeClient:
@@ -98,7 +53,6 @@ class OBSBrowserSourceProvisioningTests(unittest.TestCase):
                 return types.SimpleNamespace(scene_item_id=77)
 
             def get_scene_item_list(self, scene_name):
-                self.assert_scene = scene_name
                 return types.SimpleNamespace(scene_items=[
                     types.SimpleNamespace(source_name="Rubber Ring Cursor", scene_item_id=77),
                     types.SimpleNamespace(source_name="Game Capture", scene_item_id=12),
@@ -109,14 +63,15 @@ class OBSBrowserSourceProvisioningTests(unittest.TestCase):
 
         module = load_companion_with_fake_obs(FakeClient)
         message = module.add_browser_source({
-            "host": "127.0.0.1", "port": 4455, "password": "", "event_hub": "http://127.0.0.1:8766"
+            "host": "127.0.0.1", "port": 4455, "password": "",
+            "api_url": "http://127.0.0.1:8765",
         })
         requests = {name: data for name, data in calls}
         self.assertIn("Added or updated", message)
         self.assertEqual(requests["CreateInput"]["sceneName"], "Gameplay")
         self.assertEqual(requests["CreateInput"]["inputKind"], "browser_source")
         settings = requests["CreateInput"]["inputSettings"]
-        self.assertEqual(settings["url"], "http://127.0.0.1:8766/obs/")
+        self.assertEqual(settings["url"], "http://127.0.0.1:8765/obs/")
         self.assertEqual((settings["width"], settings["height"]), (2560, 1440))
         self.assertIn("SetSceneItemEnabled", requests)
         self.assertEqual(requests["SetSceneItemIndex"]["sceneItemIndex"], 1)
@@ -128,32 +83,26 @@ class OBSBrowserSourceProvisioningTests(unittest.TestCase):
         class FakeClient:
             def __init__(self, **kwargs):
                 pass
-
             def get_current_program_scene(self):
                 return types.SimpleNamespace(current_program_scene_name="Scene")
-
             def get_video_settings(self):
                 return types.SimpleNamespace(base_width=1920, base_height=1080)
-
             def get_input_list(self):
                 return types.SimpleNamespace(inputs=[
                     types.SimpleNamespace(input_name="Rubber Ring Cursor", input_kind="browser_source")
                 ])
-
             def send(self, request, data):
                 calls.append((request, data))
                 return types.SimpleNamespace(scene_item_id=8)
-
             def get_scene_item_list(self, scene_name):
                 return types.SimpleNamespace(scene_items=[
                     types.SimpleNamespace(source_name="Rubber Ring Cursor", scene_item_id=8)
                 ])
-
             def disconnect(self):
                 pass
 
         module = load_companion_with_fake_obs(FakeClient)
-        module.add_browser_source({"host": "localhost", "port": 4455, "event_hub": "http://127.0.0.1:8766"})
+        module.add_browser_source({"host": "localhost", "port": 4455, "api_url": "http://127.0.0.1:8765"})
         request_names = [name for name, _ in calls]
         self.assertIn("SetInputSettings", request_names)
         self.assertNotIn("CreateInput", request_names)
@@ -162,24 +111,57 @@ class OBSBrowserSourceProvisioningTests(unittest.TestCase):
         class FakeClient:
             def __init__(self, **kwargs):
                 pass
-
             def get_current_program_scene(self):
                 return types.SimpleNamespace(current_program_scene_name="Scene")
-
             def get_video_settings(self):
                 return types.SimpleNamespace(base_width=1920, base_height=1080)
-
             def get_input_list(self):
                 return types.SimpleNamespace(inputs=[
                     types.SimpleNamespace(input_name="Rubber Ring Cursor", input_kind="game_capture")
                 ])
-
             def disconnect(self):
                 pass
 
         module = load_companion_with_fake_obs(FakeClient)
         with self.assertRaisesRegex(RuntimeError, "not a Browser Source"):
             module.add_browser_source({"host": "localhost", "port": 4455})
+
+    def test_companion_default_points_to_base_api_only(self):
+        class FakeClient:
+            def __init__(self, **kwargs):
+                pass
+            def get_current_program_scene(self):
+                return types.SimpleNamespace(current_program_scene_name="Scene")
+            def get_video_settings(self):
+                return types.SimpleNamespace(base_width=1920, base_height=1080)
+            def get_input_list(self):
+                return types.SimpleNamespace(inputs=[])
+            def send(self, request, data):
+                return types.SimpleNamespace(scene_item_id=1)
+            def get_scene_item_list(self, scene_name):
+                return types.SimpleNamespace(scene_items=[types.SimpleNamespace(source_name="Rubber Ring Cursor", scene_item_id=1)])
+            def disconnect(self):
+                pass
+
+        module = load_companion_with_fake_obs(FakeClient)
+        self.assertEqual(module.DEFAULTS["api_url"], "http://127.0.0.1:8765")
+        self.assertNotIn("event_hub", module.DEFAULTS)
+
+    def test_base_panel_notification_checkboxes_map_to_obs_event_filters(self):
+        module = load_companion_with_fake_obs(lambda **kwargs: None)
+        config = {
+            "enabled": dict(module.DEFAULTS["enabled"]),
+            "notify_streaming": False,
+            "notify_scene_changes": False,
+            "notify_microphone": True,
+        }
+        module.apply_manifest_settings(config)
+        self.assertFalse(config["enabled"]["stream_started"])
+        self.assertFalse(config["enabled"]["stream_error"])
+        self.assertFalse(config["enabled"]["scene_changed"])
+        self.assertTrue(config["enabled"]["mic_muted"])
+        self.assertTrue(config["enabled"]["mic_unmuted"])
+        self.assertTrue(config["enabled"]["recording_started"])
 
 
 if __name__ == "__main__":

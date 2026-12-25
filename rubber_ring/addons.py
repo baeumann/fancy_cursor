@@ -1,0 +1,448 @@
+"""Small, manifest-driven add-on manager for Rubber Ring Follower.
+
+Add-ons remain independent processes. Their settings panels are contributed to
+ the main control panel through the manifest's declarative ``settings`` schema;
+ no add-on needs to run its own configuration web server.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+ADDON_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+SETTING_TYPES = {"text", "password", "number", "checkbox", "select", "json"}
+
+BUILTIN_ADDONS: list[dict[str, Any]] = [
+    {
+        "id": "obs-companion", "name": "OBS Studio Companion",
+        "description": "OBS events and transparent cursor source. Uses the main Rubber Ring server.",
+        "binary": "obs-companion/RubberRingOBSCompanion.exe",
+        "binary_unix": "obs-companion/RubberRingOBSCompanion.bin",
+        "source": "obs/companion.py", "legacy_folder": "obs-companion",
+        "auto_start": False, "hide_console": True, "pass_config": True,
+        "settings": [
+            {"key": "host", "label": "OBS WebSocket host", "type": "text", "default": "127.0.0.1", "max_length": 255},
+            {"key": "port", "label": "WebSocket port", "type": "number", "default": 4455, "min": 1, "max": 65535, "step": 1},
+            {"key": "password", "label": "WebSocket password", "type": "password", "default": "", "secret": True},
+            {"key": "mic_input", "label": "Microphone input filter (optional)", "type": "text", "default": "", "max_length": 128},
+            {"key": "duration", "label": "Notification duration (seconds)", "type": "number", "default": 5, "min": 0.5, "max": 60, "step": 0.5},
+            {"key": "sounds", "label": "Play notification sounds", "type": "checkbox", "default": True},
+            {"key": "notify_streaming", "label": "Streaming start, stop and error notifications", "type": "checkbox", "default": True},
+            {"key": "notify_recording", "label": "Recording start and stop notifications", "type": "checkbox", "default": True},
+            {"key": "notify_scene_changes", "label": "Scene change notifications", "type": "checkbox", "default": True},
+            {"key": "notify_microphone", "label": "Microphone mute and unmute notifications", "type": "checkbox", "default": True},
+            {"key": "notify_replay_saves", "label": "Replay buffer saved notifications", "type": "checkbox", "default": True},
+            {"key": "event_styles", "label": "Advanced event styling (JSON)", "type": "json", "default": {}, "wide": True},
+        ],
+        "actions": [{"id": "add-source", "label": "Add / update transparent cursor source", "args": ["--add-source"]}],
+    },
+    {
+        "id": "scheduler", "name": "Reminder Scheduler",
+        "description": "Runs reminder checks separately; edit reminders in the main control panel.",
+        "binary": "scheduler-addon/RubberRingScheduler.exe",
+        "binary_unix": "scheduler-addon/RubberRingScheduler.bin",
+        "source": "scheduler_addon.py", "legacy_folder": "scheduler-addon",
+        "auto_start": True, "hide_console": True, "pass_config": True,
+        "settings": [{"key": "poll_interval", "label": "Check interval (seconds)", "type": "number", "default": 1.0, "min": 0.25, "max": 10, "step": 0.25}],
+        "actions": [],
+    },
+    {"id": "audio-visualizer", "name": "Audio Visualizer", "description": "Optional audio spectrum visualizer.", "binary": "audio-visualizer/RubberRingAudioVisualizer.exe", "binary_unix": "audio-visualizer/RubberRingAudioVisualizer.bin", "source": "audio_visualizer.py", "legacy_folder": "audio-visualizer", "auto_start": False, "hide_console": False, "pass_config": False, "settings": [], "actions": []},
+    {"id": "twitch-alerts", "name": "Twitch Alerts", "description": "Twitch EventSub alert integration.", "binary": "twitch-addon/RubberRingTwitchAddon.exe", "binary_unix": "twitch-addon/RubberRingTwitchAddon.bin", "source": "twitch_auth.py", "legacy_folder": "twitch-addon", "auto_start": False, "hide_console": False, "pass_config": False, "settings": [], "actions": []},
+    {"id": "twitch-chat", "name": "Twitch Chat Overlay", "description": "Optional chat bubbles beside the cursor.", "binary": "twitch-chat-addon/RubberRingTwitchChat.exe", "binary_unix": "twitch-chat-addon/RubberRingTwitchChat.bin", "source": "twitch_chat_overlay.py", "legacy_folder": "twitch-chat-addon", "auto_start": False, "hide_console": False, "pass_config": False, "settings": [], "actions": []},
+]
+
+
+class AddonManager:
+    """Discover, configure and launch add-ons without bespoke UI code."""
+
+    def __init__(self, install_dir: str | Path, config_dir: str | Path, api_url: str,
+                 manifest_path: str | Path | None = None):
+        self.install_dir = Path(install_dir).resolve()
+        self.source_dir = Path(__file__).resolve().parents[1]
+        self.config_dir = Path(config_dir).resolve()
+        self.api_url = api_url.rstrip("/")
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._processes: dict[str, subprocess.Popen] = {}
+        self._last_errors: dict[str, str] = {}
+        self._log_paths: dict[str, Path] = {}
+        self._addons = self._load_manifest(manifest_path)
+
+    def _load_manifest(self, manifest_path: str | Path | None) -> dict[str, dict[str, Any]]:
+        candidates = []
+        if manifest_path:
+            candidates.append(Path(manifest_path))
+        candidates.extend([
+            self.install_dir / "addons" / "manifest.json",
+            self.source_dir / "addons" / "manifest.json",
+        ])
+        raw: Any = None
+        for candidate in candidates:
+            try:
+                raw = json.loads(candidate.read_text(encoding="utf-8"))
+                break
+            except (OSError, json.JSONDecodeError):
+                continue
+        descriptors = raw.get("addons") if isinstance(raw, dict) else BUILTIN_ADDONS
+        if not isinstance(descriptors, list):
+            descriptors = BUILTIN_ADDONS
+        result: dict[str, dict[str, Any]] = {}
+        for item in descriptors:
+            if not isinstance(item, dict):
+                continue
+            addon_id = str(item.get("id", ""))
+            if not ADDON_ID.fullmatch(addon_id):
+                continue
+            descriptor = copy.deepcopy(item)
+            raw_settings = descriptor.get("settings", [])
+            settings: list[dict[str, Any]] = []
+            seen_keys: set[str] = set()
+            if isinstance(raw_settings, list):
+                for field in raw_settings:
+                    if not isinstance(field, dict):
+                        continue
+                    key = str(field.get("key", ""))
+                    if not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", key) or key in seen_keys:
+                        continue
+                    if str(field.get("type", "text")) not in SETTING_TYPES:
+                        continue
+                    seen_keys.add(key)
+                    settings.append(copy.deepcopy(field))
+            raw_actions = descriptor.get("actions", [])
+            actions: list[dict[str, Any]] = []
+            if isinstance(raw_actions, list):
+                seen_actions: set[str] = set()
+                for action in raw_actions:
+                    if not isinstance(action, dict):
+                        continue
+                    action_id = str(action.get("id", ""))
+                    args = action.get("args", [])
+                    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", action_id) or action_id in seen_actions:
+                        continue
+                    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+                        continue
+                    seen_actions.add(action_id)
+                    actions.append(copy.deepcopy(action))
+            descriptor["settings"] = settings
+            descriptor["actions"] = actions
+            result[addon_id] = descriptor
+        return result or {item["id"]: copy.deepcopy(item) for item in BUILTIN_ADDONS}
+
+    def _descriptor(self, addon_id: str) -> dict[str, Any]:
+        try:
+            return self._addons[addon_id]
+        except KeyError as exc:
+            raise ValueError(f"Unknown add-on: {addon_id}") from exc
+
+    def _config_path(self, addon_id: str) -> Path:
+        return self.config_dir / f"{addon_id}.json"
+
+    def _log_path(self, addon_id: str) -> Path:
+        return self.config_dir / "logs" / f"{addon_id}.log"
+
+    def _defaults(self, descriptor: dict[str, Any]) -> dict[str, Any]:
+        values = {"auto_start": bool(descriptor.get("auto_start", False))}
+        for field in descriptor.get("settings", []):
+            if isinstance(field, dict) and field.get("key"):
+                values[str(field["key"])] = copy.deepcopy(field.get("default"))
+        return values
+
+    def _read_config(self, addon_id: str) -> dict[str, Any]:
+        descriptor = self._descriptor(addon_id)
+        config = self._defaults(descriptor)
+        try:
+            stored = json.loads(self._config_path(addon_id).read_text(encoding="utf-8"))
+            if isinstance(stored, dict):
+                config.update(stored)
+        except (OSError, json.JSONDecodeError):
+            pass
+        return config
+
+    @staticmethod
+    def _coerce_setting(value: Any, field: dict[str, Any]) -> Any:
+        kind = str(field.get("type", "text"))
+        if kind == "checkbox":
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, str) and value.strip().lower() in {"true", "1", "yes", "on"}:
+                return True
+            if isinstance(value, str) and value.strip().lower() in {"false", "0", "no", "off", ""}:
+                return False
+            raise ValueError(f"{field.get('label', field.get('key'))} must be true or false.")
+        if kind == "number":
+            try:
+                number = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{field.get('label', field.get('key'))} must be a number.") from exc
+            minimum = float(field.get("min", -1e12))
+            maximum = float(field.get("max", 1e12))
+            if not minimum <= number <= maximum:
+                raise ValueError(f"{field.get('label', field.get('key'))} must be between {minimum:g} and {maximum:g}.")
+            if field.get("step", 1) == 1:
+                return int(number) if number.is_integer() else number
+            return number
+        if kind == "select":
+            allowed = [str(option.get("value")) for option in field.get("options", []) if isinstance(option, dict)]
+            value = str(value)
+            if value not in allowed:
+                raise ValueError(f"Invalid option for {field.get('label', field.get('key'))}.")
+            return value
+        if kind == "json":
+            if isinstance(value, str):
+                if len(value.encode("utf-8")) > 16 * 1024:
+                    raise ValueError(f"{field.get('label', field.get('key'))} is too large.")
+                try:
+                    parsed = json.loads(value or "{}")
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"{field.get('label', field.get('key'))} must contain valid JSON.") from exc
+            else:
+                parsed = value
+            if not isinstance(parsed, dict):
+                raise ValueError(f"{field.get('label', field.get('key'))} must be a JSON object.")
+            if len(json.dumps(parsed, ensure_ascii=False).encode("utf-8")) > 16 * 1024:
+                raise ValueError(f"{field.get('label', field.get('key'))} is too large.")
+            return parsed
+        text = str(value)
+        limit = max(1, min(int(field.get("max_length", 512)), 2048))
+        if len(text) > limit:
+            raise ValueError(f"{field.get('label', field.get('key'))} is too long.")
+        return text
+
+    def save_config(self, addon_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Add-on settings must be an object.")
+        descriptor = self._descriptor(addon_id)
+        with self._lock:
+            config = self._read_config(addon_id)
+            fields = {str(f["key"]): f for f in descriptor.get("settings", []) if isinstance(f, dict) and f.get("key")}
+            if "auto_start" in payload:
+                config["auto_start"] = bool(payload["auto_start"])
+            values = payload.get("settings", payload)
+            if not isinstance(values, dict):
+                raise ValueError("settings must be an object.")
+            for key, value in values.items():
+                field = fields.get(str(key))
+                if field is None:
+                    continue
+                if field.get("secret") and not str(value):
+                    continue  # An empty password means retain the stored password.
+                config[str(key)] = self._coerce_setting(value, field)
+            path = self._config_path(addon_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(config, indent=2), encoding="utf-8")
+            try:
+                os.chmod(temporary, 0o600)
+            except OSError:
+                pass
+            temporary.replace(path)
+            return self.public_config(addon_id, config)
+
+    def public_config(self, addon_id: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
+        descriptor = self._descriptor(addon_id)
+        config = config or self._read_config(addon_id)
+        result = copy.deepcopy(config)
+        for field in descriptor.get("settings", []):
+            if isinstance(field, dict) and field.get("secret"):
+                key = str(field.get("key"))
+                result[key] = ""
+                result[f"{key}_set"] = bool(config.get(key))
+        return result
+
+    def _executable(self, descriptor: dict[str, Any]) -> Path | None:
+        executable = descriptor.get("binary") if os.name == "nt" else descriptor.get("binary_unix", descriptor.get("binary"))
+        if not executable:
+            return None
+        binary_name = Path(str(executable)).name
+        candidates = [
+            self.install_dir / executable,
+            self.install_dir / descriptor.get("legacy_folder", "") / binary_name,
+            self.install_dir / binary_name,
+            self.install_dir / "dist" / executable,
+            self.source_dir / "dist" / executable,
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate.resolve()
+
+        # GitHub release assets use platform-qualified filenames (for example
+        # RubberRingOBSCompanion-windows-X64.exe). Accept an extracted asset
+        # beside the base application as well as the normal build subfolder.
+        stem = Path(binary_name).stem
+        if os.name == "nt":
+            patterns = (f"{stem}-windows-*.exe",)
+        elif sys.platform == "darwin":
+            patterns = (f"{stem}-macos-*",)
+        else:
+            patterns = (f"{stem}-linux-*",)
+        for pattern in patterns:
+            for candidate in sorted(self.install_dir.glob(pattern)):
+                if not candidate.is_file() or candidate.name.endswith((".zip", ".tar.gz", ".sha256")):
+                    continue
+                if os.name != "nt" and not os.access(candidate, os.X_OK):
+                    continue
+                return candidate.resolve()
+        return None
+
+    def _is_available(self, descriptor: dict[str, Any]) -> bool:
+        if self._executable(descriptor) is not None:
+            return True
+        source_relative = descriptor.get("source")
+        source = self.source_dir / str(source_relative) if source_relative else None
+        runtime_name = Path(sys.executable).stem.lower()
+        return bool(source and source.is_file() and runtime_name.startswith(("python", "pypy")))
+
+    def _command(self, addon_id: str, extra_args: list[str] | None = None) -> tuple[list[str], dict[str, str], Path]:
+        descriptor = self._descriptor(addon_id)
+        config_path = self._config_path(addon_id)
+        log_path = self._log_path(addon_id)
+        executable = self._executable(descriptor)
+        if executable is not None:
+            command = [str(executable)]
+            working_dir = executable.parent
+        else:
+            source_relative = descriptor.get("source")
+            source = self.source_dir / str(source_relative) if source_relative else None
+            runtime_name = Path(sys.executable).stem.lower()
+            if source is None or not source.is_file() or not runtime_name.startswith(("python", "pypy")):
+                expected = descriptor.get("binary") if os.name == "nt" else descriptor.get("binary_unix")
+                raise FileNotFoundError(f"{descriptor.get('name', addon_id)} executable not found: {expected}. Build or install this add-on beside Rubber Ring Follower.")
+            command = [sys.executable, str(source)]
+            working_dir = self.source_dir
+
+        if descriptor.get("pass_config"):
+            command += ["--api-url", self.api_url, "--config", str(config_path), "--log-file", str(log_path)]
+        elif addon_id in {"twitch-chat", "twitch-alerts"}:
+            command += []
+        if extra_args:
+            command += list(extra_args)
+
+        env = os.environ.copy()
+        env.update({"RUBBER_RING_BASE_URL": self.api_url, "RUBBER_RING_ADDON_ID": addon_id,
+                    "RUBBER_RING_ADDON_CONFIG": str(config_path)})
+        return command, env, working_dir
+
+    def _process_status(self, addon_id: str) -> dict[str, Any]:
+        process = self._processes.get(addon_id)
+        running = process is not None and process.poll() is None
+        if process is not None and not running:
+            code = process.poll()
+            self._processes.pop(addon_id, None)
+            if code not in (0, None) and addon_id not in self._last_errors:
+                self._last_errors[addon_id] = self._tail(self._log_path(addon_id)) or f"Process exited with code {code}."
+        return {"running": running, "pid": process.pid if running and process is not None else None,
+                "last_error": self._last_errors.get(addon_id)}
+
+    @staticmethod
+    def _tail(path: Path, limit: int = 1200) -> str:
+        try:
+            with path.open("rb") as handle:
+                handle.seek(max(0, path.stat().st_size - limit))
+                return handle.read().decode("utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+
+    def list_addons(self, integrations: dict[str, Any] | None = None) -> dict[str, Any]:
+        integrations = integrations or {}
+        items = []
+        with self._lock:
+            for addon_id, descriptor in self._addons.items():
+                process = self._process_status(addon_id)
+                integration = integrations.get(addon_id, {}) if isinstance(integrations, dict) else {}
+                items.append({
+                    "id": addon_id, "name": descriptor.get("name", addon_id),
+                    "description": descriptor.get("description", ""),
+                    "settings": copy.deepcopy(descriptor.get("settings", [])),
+                    "actions": copy.deepcopy(descriptor.get("actions", [])),
+                    "config": self.public_config(addon_id),
+                    "running": process["running"], "pid": process["pid"],
+                    "last_error": process["last_error"],
+                    "integration_status": integration.get("status") if isinstance(integration, dict) else None,
+                    "installed": self._is_available(descriptor),
+                })
+        return {"addons": items}
+
+    def start(self, addon_id: str) -> dict[str, Any]:
+        descriptor = self._descriptor(addon_id)
+        with self._lock:
+            current = self._process_status(addon_id)
+            if current["running"]:
+                return current
+            self._last_errors.pop(addon_id, None)
+            command, env, working_dir = self._command(addon_id)
+            log_path = self._log_path(addon_id)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" and descriptor.get("hide_console", False) else 0
+            with log_path.open("ab") as stream:
+                process = subprocess.Popen(command, cwd=str(working_dir), env=env,
+                    stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                    creationflags=flags, close_fds=(os.name != "nt"))
+            self._processes[addon_id] = process
+            time.sleep(0.08)
+            status = self._process_status(addon_id)
+            if not status["running"]:
+                raise RuntimeError(status["last_error"] or f"{descriptor.get('name')} exited immediately.")
+            return status
+
+    def stop(self, addon_id: str) -> dict[str, Any]:
+        self._descriptor(addon_id)
+        with self._lock:
+            process = self._processes.get(addon_id)
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+            self._processes.pop(addon_id, None)
+            return self._process_status(addon_id)
+
+    def run_action(self, addon_id: str, action_id: str) -> dict[str, Any]:
+        descriptor = self._descriptor(addon_id)
+        action = next((a for a in descriptor.get("actions", []) if isinstance(a, dict) and a.get("id") == action_id), None)
+        if action is None:
+            raise ValueError(f"Unknown action '{action_id}' for add-on '{addon_id}'.")
+        extra = [str(v) for v in action.get("args", [])]
+        command, env, working_dir = self._command(addon_id, extra)
+        log_path = self._log_path(addon_id)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        result = subprocess.run(command, cwd=str(working_dir), env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+            timeout=30, creationflags=flags, check=False)
+        if result.returncode:
+            detail = (result.stdout or "").strip() or f"Action failed with exit code {result.returncode}."
+            self._last_errors[addon_id] = detail
+            raise RuntimeError(detail)
+        return {"ok": True, "output": (result.stdout or "").strip(), "message": action.get("description") or action.get("label") or "Action completed."}
+
+    def start_auto_enabled(self) -> list[dict[str, Any]]:
+        results = []
+        for addon_id, descriptor in self._addons.items():
+            if self._read_config(addon_id).get("auto_start"):
+                if not self._is_available(descriptor):
+                    # Add-on downloads are optional release assets. Do not turn
+                    # a missing optional executable into a startup error.
+                    results.append({"id": addon_id, "running": False, "installed": False, "skipped": True})
+                    continue
+                try:
+                    results.append({"id": addon_id, **self.start(addon_id)})
+                except Exception as exc:
+                    self._last_errors[addon_id] = str(exc)
+                    results.append({"id": addon_id, "running": False, "last_error": str(exc)})
+        return results
+
+    def close(self) -> None:
+        for addon_id in list(self._addons):
+            try:
+                self.stop(addon_id)
+            except Exception:
+                pass
