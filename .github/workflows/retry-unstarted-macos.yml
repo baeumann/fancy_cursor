@@ -1,0 +1,67 @@
+name: Retry macOS jobs not acquired by hosted runner
+
+on:
+  workflow_run:
+    workflows:
+      - Build and Release Rubber Ring Follower + Add-ons
+    types:
+      - completed
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  retry-unstarted-macos:
+    # Retry only runner-allocation cancellations. Do not mask real build failures.
+    # Five attempts means the original run plus at most four automated retries.
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 5 &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Detect macOS jobs cancelled before their first step
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          jobs_json="$(gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs?per_page=100")"
+          retryable_macos="$(jq '[.jobs[] |
+            select(
+              .conclusion == "cancelled" and
+              ((.steps // []) | length) == 0 and
+              (.name | test("macOS"; "i"))
+            )] | length' <<< "$jobs_json")"
+          real_failures="$(jq '[.jobs[] | select(.conclusion == "failure")] | length' <<< "$jobs_json")"
+
+          echo "macOS jobs cancelled before starting: ${retryable_macos}"
+          echo "Jobs with an actual failure conclusion: ${real_failures}"
+          echo "retryable=${retryable_macos}" >> "$GITHUB_OUTPUT"
+          echo "real_failures=${real_failures}" >> "$GITHUB_OUTPUT"
+
+      - name: Retry failed jobs and their dependants
+        if: steps.detect.outputs.retryable != '0' && steps.detect.outputs.real_failures == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Retrying jobs that never acquired a hosted macOS runner."
+          gh run rerun "$RUN_ID" --failed --repo "$GH_REPO"
+
+      - name: Leave genuine build failures for normal debugging
+        if: steps.detect.outputs.real_failures != '0'
+        run: |
+          echo "At least one job ran and failed. No automatic retry was started."
+          echo "Inspect the failing step; this helper is only for runner-allocation cancellations."
