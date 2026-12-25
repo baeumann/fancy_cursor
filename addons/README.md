@@ -60,6 +60,7 @@ RUBBER_RING_ADDON_ID
 RUBBER_RING_ADDON_CONFIG
 RUBBER_RING_ADDON_REGISTRATION_TOKEN
 RUBBER_RING_ADDON_REGISTER_URL
+```
 
 The SDK sends `POST /v1/addons/register` with the add-on ID and UI schema, authenticated by the `X-Rubber-Ring-Addon-Token` header. The token is random per process lifetime and is invalidated when the add-on stops. Add-ons should not invent their own registration tokens or expose this endpoint outside loopback.
 
@@ -92,3 +93,13 @@ Other integrations can use `POST /v1/position`, `GET /v1/state`, and `GET /v1/di
 Add the add-on's launcher metadata to `addons/manifest.json`, add a target to `build_rubber_ring.py`, and add its platform artifacts to `.github/workflows/build.yml` and `release-manifest.json`. Include `rubber_ring` in standalone/frozen builds if the add-on imports `rubber_ring.addon_sdk`.
 
 Place the executable in its declared `binary` / `binary_unix` subfolder beside `RubberRingFollower.exe` (or its platform equivalent).
+
+
+### Runtime liveness and controls
+
+Each add-on registers its own UI schema when the base app launches it. The SDK
+then sends an authenticated heartbeat every four seconds. The base app removes
+the contributed controls and actions when the process exits or no heartbeat is
+received for 15 seconds. User configuration remains saved; secret values stay
+redacted from API responses. Rebuild each add-on after changing the SDK so it
+contains the heartbeat client.

@@ -30,13 +30,28 @@ class AddonSdkTests(unittest.TestCase):
             "RUBBER_RING_ADDON_ID": "demo-addon",
             "RUBBER_RING_ADDON_REGISTRATION_TOKEN": "test-token",
             "RUBBER_RING_BASE_URL": "http://127.0.0.1:8765",
-        }, clear=False), patch.object(addon_sdk, "urlopen", side_effect=fake_urlopen):
+        }, clear=False), patch.object(addon_sdk, "urlopen", side_effect=fake_urlopen), \
+             patch.object(addon_sdk, "_start_heartbeat") as start_heartbeat:
             registered = addon_sdk.register_addon({"name": "Demo", "settings": [], "actions": []})
+        start_heartbeat.assert_called_once_with("http://127.0.0.1:8765", "demo-addon", "test-token")
         self.assertTrue(registered)
         self.assertEqual(captured["url"], "http://127.0.0.1:8765/v1/addons/register")
         self.assertEqual(captured["body"]["addon_id"], "demo-addon")
         self.assertEqual(captured["body"]["manifest"]["name"], "Demo")
         self.assertEqual(captured["headers"]["X-rubber-ring-addon-token"], "test-token")
+
+    def test_heartbeat_uses_the_same_manager_token(self):
+        captured = {}
+        def fake_urlopen(request, timeout=0):
+            captured["url"] = request.full_url
+            captured["headers"] = dict(request.header_items())
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            return _Response({"ok": True})
+        with patch.object(addon_sdk, "urlopen", side_effect=fake_urlopen):
+            self.assertTrue(addon_sdk._send_heartbeat("http://127.0.0.1:8765", "demo-addon", "token"))
+        self.assertEqual(captured["url"], "http://127.0.0.1:8765/v1/addons/heartbeat")
+        self.assertEqual(captured["body"]["addon_id"], "demo-addon")
+        self.assertEqual(captured["headers"]["X-rubber-ring-addon-token"], "token")
 
     def test_manual_launch_without_manager_token_skips_registration(self):
         with patch.dict(os.environ, {

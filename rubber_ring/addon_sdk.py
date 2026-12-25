@@ -6,15 +6,66 @@ only HTTP server; this helper only sends a registration request to it.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
+import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 LOG = logging.getLogger("rubber-ring-addon-sdk")
+HEARTBEAT_INTERVAL_SECONDS = 4.0
+_HEARTBEAT_STOP = threading.Event()
+_HEARTBEAT_THREAD: threading.Thread | None = None
+
+
+def _send_heartbeat(base_url: str, addon_id: str, token: str, timeout: float = 2.0) -> bool:
+    body = json.dumps({"addon_id": addon_id}).encode("utf-8")
+    request = Request(
+        base_url + "/v1/addons/heartbeat",
+        data=body,
+        headers={"Content-Type": "application/json", "X-Rubber-Ring-Addon-Token": token},
+        method="POST",
+    )
+    with urlopen(request, timeout=timeout) as response:
+        response.read()
+    return True
+
+
+def _heartbeat_loop(base_url: str, addon_id: str, token: str) -> None:
+    """Keep the registered controls alive while this add-on process is alive."""
+    while not _HEARTBEAT_STOP.wait(HEARTBEAT_INTERVAL_SECONDS):
+        try:
+            _send_heartbeat(base_url, addon_id, token)
+        except HTTPError as exc:
+            if exc.code in (400, 401, 403, 404):
+                LOG.warning("Add-on heartbeat rejected by Rubber Ring (%s); controls will expire until restarted.", exc.code)
+                return
+            LOG.debug("Add-on heartbeat failed temporarily: %s", exc)
+        except (URLError, TimeoutError, OSError, ValueError) as exc:
+            LOG.debug("Add-on heartbeat failed temporarily: %s", exc)
+
+
+def _start_heartbeat(base_url: str, addon_id: str, token: str) -> None:
+    global _HEARTBEAT_THREAD
+    if _HEARTBEAT_THREAD is not None and _HEARTBEAT_THREAD.is_alive():
+        return
+    _HEARTBEAT_STOP.clear()
+    _HEARTBEAT_THREAD = threading.Thread(
+        target=_heartbeat_loop, args=(base_url, addon_id, token),
+        name=f"RubberRingAddonHeartbeat-{addon_id}", daemon=True,
+    )
+    _HEARTBEAT_THREAD.start()
+
+
+def _stop_heartbeat() -> None:
+    _HEARTBEAT_STOP.set()
+
+
+atexit.register(_stop_heartbeat)
 
 
 def register_addon(
@@ -56,6 +107,7 @@ def register_addon(
             with urlopen(request, timeout=timeout) as response:
                 result = json.loads(response.read().decode("utf-8") or "{}")
             LOG.info("Registered controls with Rubber Ring (%s).", result.get("schema_revision", "ok"))
+            _start_heartbeat(base_url, resolved_id, token)
             return True
         except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
             last_error = exc

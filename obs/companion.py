@@ -29,6 +29,11 @@ from rubber_ring.addon_sdk import register_addon
 LOG = logging.getLogger("rubber-ring-obs")
 
 
+def configure_obs_client_logging() -> None:
+    """Prevent third-party INFO logs from exposing WebSocket credentials."""
+    logging.getLogger("obsws_python").setLevel(logging.WARNING)
+
+
 def require_obsws_python():
     """Return the OBS client module or raise a clear, loggable startup error."""
     if obs is None:
@@ -47,7 +52,8 @@ ADDON_MANIFEST = {
     "settings": [
         {"key": "host", "label": "OBS WebSocket host", "type": "text", "default": "127.0.0.1", "max_length": 255},
         {"key": "port", "label": "WebSocket port", "type": "number", "default": 4455, "min": 1, "max": 65535, "step": 1},
-        {"key": "password", "label": "WebSocket password", "type": "password", "default": "", "secret": True},
+        {"key": "password", "label": "WebSocket password", "type": "password", "default": "", "secret": True,
+         "description": "Use the password from OBS → Tools → WebSocket Server Settings. Saving changes restarts the companion."},
         {"key": "mic_input", "label": "Microphone input filter (optional)", "type": "text", "default": "", "max_length": 128},
         {"key": "duration", "label": "Notification duration (seconds)", "type": "number", "default": 5, "min": 0.5, "max": 60, "step": 0.5},
         {"key": "sounds", "label": "Play notification sounds", "type": "checkbox", "default": True},
@@ -379,8 +385,24 @@ def run_forever(cfg: dict, stop_event: threading.Event | None = None) -> None:
 
         except Exception as exc:
             if not stop_event.is_set():
-                LOG.warning("OBS connection unavailable: %s", exc)
-                set_integration(cfg, "reconnecting")
+                error_text = str(exc).strip()
+                auth_password_missing = (
+                    "authentication enabled but no password provided" in error_text.lower()
+                    or "authentication failed" in error_text.lower() and not str(cfg.get("password", ""))
+                )
+                if auth_password_missing:
+                    LOG.error(
+                        "OBS WebSocket authentication is enabled, but Rubber Ring has no password saved. "
+                        "Open the Rubber Ring Add-ons panel → OBS Studio Companion → WebSocket password, "
+                        "enter the password from OBS Tools → WebSocket Server Settings, then Save settings. "
+                        "The companion will restart with the new password. Details: %s",
+                        error_text,
+                    )
+                    set_integration(cfg, "needs-credentials")
+                    retry_delay = 15.0
+                else:
+                    LOG.warning("OBS connection unavailable: %s", exc)
+                    set_integration(cfg, "reconnecting")
         finally:
             for client in (request_client, event_client):
                 if client is not None:
@@ -418,6 +440,10 @@ def main() -> None:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         handlers=handlers, force=True)
+    # obsws-python logs connection arguments at INFO, including the password.
+    # Keep that logger at WARNING so saved WebSocket credentials never appear
+    # in the companion log or in the Add-ons panel's last-error message.
+    configure_obs_client_logging()
 
     config_path = Path(args.config)
     config_path.parent.mkdir(parents=True, exist_ok=True)

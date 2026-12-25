@@ -48,16 +48,23 @@ except ImportError:  # pragma: no cover - only available on Windows
 
 # Add-ons are independent processes. The base app owns the only HTTP server,
 # the shared event state and the extension points used by add-on settings UI.
+# Keep imports isolated: a profile/renderer import problem must not disable the
+# Add-on Manager and make the entire Add-ons panel report "Unavailable".
 try:
     from rubber_ring.addons import AddonManager
+    ADDON_MANAGER_IMPORT_ERROR: Exception | None = None
+except Exception as addon_manager_import_error:  # pragma: no cover - damaged optional package
+    AddonManager = None  # type: ignore[assignment,misc]
+    ADDON_MANAGER_IMPORT_ERROR = addon_manager_import_error
+
+try:
     from rubber_ring.profiles import ProfileStore
     from rubber_ring.service import RuntimeState
-    ADDON_IMPORT_ERROR: Exception | None = None
-except Exception as addon_import_error:  # pragma: no cover - damaged optional package
-    AddonManager = None  # type: ignore[assignment,misc]
+    RUNTIME_IMPORT_ERROR: Exception | None = None
+except Exception as runtime_import_error:  # pragma: no cover - damaged optional package
     ProfileStore = None  # type: ignore[assignment,misc]
     RuntimeState = None  # type: ignore[assignment,misc]
-    ADDON_IMPORT_ERROR = addon_import_error
+    RUNTIME_IMPORT_ERROR = runtime_import_error
 
 
 # ---------------------------------------------------------------------------
@@ -622,6 +629,7 @@ HTML_UI = r"""<!DOCTYPE html>
     .addon-state.running { color: #9fffd8; }
     .addon-state.error { color: #ff8585; }
     .addon-description { margin: 7px 0 10px; color: #aab3bb; font-size: .82rem; line-height: 1.45; }
+    .addon-field-help { display: block; margin-top: 5px; color: #8d99a3; font-size: .78rem; line-height: 1.4; }
     .addon-settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
     .addon-settings .wide { grid-column: 1 / -1; }
     .addon-settings label { margin-top: 10px; }
@@ -893,7 +901,10 @@ HTML_UI = r"""<!DOCTYPE html>
         headers: { 'Content-Type': 'application/json', ...(options.headers || {}) }
       });
       const result = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(result.error || `Request failed (${response.status})`);
+      if (!response.ok) {
+        const detail = result.detail ? ` — ${result.detail}` : '';
+        throw new Error((result.error || `Request failed (${response.status})`) + detail);
+      }
       return result;
     }
 
@@ -1012,19 +1023,20 @@ HTML_UI = r"""<!DOCTYPE html>
       const label = escapeHtml(field.label || key);
       const value = config[key] ?? field.default ?? '';
       const wide = field.wide || field.type === 'password' ? 'wide' : '';
+      const help = field.description ? `<small class="addon-field-help">${escapeHtml(field.description)}</small>` : '';
       if (field.type === 'checkbox') {
-        return `<label class="addon-check ${wide}"><input type="checkbox" data-addon-setting="${escapeHtml(key)}" ${value ? 'checked' : ''}> ${label}</label>`;
+        return `<div class="${wide}"><label class="addon-check"><input type="checkbox" data-addon-setting="${escapeHtml(key)}" ${value ? 'checked' : ''}> ${label}</label>${help}</div>`;
       }
       if (field.type === 'select') {
         const options = (field.options || []).map(option => {
           const optionValue = String(option.value ?? '');
           return `<option value="${escapeHtml(optionValue)}" ${optionValue === String(value) ? 'selected' : ''}>${escapeHtml(option.label ?? optionValue)}</option>`;
         }).join('');
-        return `<div class="${wide}"><label>${label}<select data-addon-setting="${escapeHtml(key)}">${options}</select></label></div>`;
+        return `<div class="${wide}"><label>${label}<select data-addon-setting="${escapeHtml(key)}">${options}</select></label>${help}</div>`;
       }
       if (field.type === 'json') {
         const jsonValue = typeof value === 'string' ? value : JSON.stringify(value ?? {}, null, 2);
-        return `<div class="wide"><label>${label}<textarea rows="7" spellcheck="false" data-addon-setting="${escapeHtml(key)}" data-addon-setting-type="json">${escapeHtml(jsonValue)}</textarea></label></div>`;
+        return `<div class="wide"><label>${label}<textarea rows="7" spellcheck="false" data-addon-setting="${escapeHtml(key)}" data-addon-setting-type="json">${escapeHtml(jsonValue)}</textarea></label>${help}</div>`;
       }
       const inputType = field.type === 'password' ? 'password' : (field.type === 'number' ? 'number' : 'text');
       const inputValue = field.type === 'password' ? '' : value;
@@ -1037,11 +1049,12 @@ HTML_UI = r"""<!DOCTYPE html>
         placeholder ? `placeholder="${escapeHtml(placeholder)}"` : '',
         field.secret ? 'autocomplete="new-password"' : 'autocomplete="off"'
       ].filter(Boolean).join(' ');
-      return `<div class="${wide}"><label>${label}<input type="${inputType}" data-addon-setting="${escapeHtml(key)}" value="${escapeHtml(inputValue)}" ${attrs}></label></div>`;
+      return `<div class="${wide}"><label>${label}<input type="${inputType}" data-addon-setting="${escapeHtml(key)}" value="${escapeHtml(inputValue)}" ${attrs}></label>${help}</div>`;
     }
 
     function addonStateLabel(addon) {
       if (addon.last_error) return ['Error', 'error'];
+      if (addon.running && addon.integration_status === 'needs-credentials') return ['Password required', 'error'];
       if (addon.running && addon.integration_status === 'connected') return ['Connected', 'running'];
       if (addon.running && addon.integration_status === 'reconnecting') return ['Reconnecting', 'running'];
       if (addon.running) return ['Running', 'running'];
@@ -1057,7 +1070,9 @@ HTML_UI = r"""<!DOCTYPE html>
         const actions = (addon.actions || []).map(action =>
           `<button class="secondary" type="button" data-addon-action="${escapeHtml(action.id)}" data-addon-id="${escapeHtml(addon.id)}">${escapeHtml(action.label || action.id)}</button>`
         ).join('');
-        const message = addon.last_error || (addon.installed ? '' : 'Executable not found. Build or install this add-on beside Rubber Ring Follower.');
+        const message = addon.last_error || (addon.integration_status === 'needs-credentials' && addon.id === 'obs-companion'
+          ? 'OBS requires a WebSocket password. Enter it below and save settings; the companion will restart automatically.'
+          : (addon.installed ? '' : 'Executable not found. Build or install this add-on beside Rubber Ring Follower.'));
         return `<article class="addon-item" data-addon-card="${escapeHtml(addon.id)}">
           <div class="addon-heading"><h3 class="addon-name">${escapeHtml(addon.name)}</h3><span class="addon-state ${state[1]}" data-addon-state>${escapeHtml(state[0])}</span></div>
           <p class="addon-description">${escapeHtml(addon.description || '')}</p>
@@ -1103,7 +1118,7 @@ HTML_UI = r"""<!DOCTYPE html>
         else updateAddonStatuses(items);
       } catch (error) {
         addonsCount.textContent = 'Unavailable';
-        addonsMessage.textContent = `Could not load add-ons: ${error.message}`;
+        addonsMessage.textContent = `Could not load add-ons: ${error.message}. The panel will retry automatically.`;
         addonsMessage.classList.add('error');
       }
     }
@@ -1896,14 +1911,23 @@ class RingAPIHandler(BaseHTTPRequestHandler):
         if path == "/addons":
             manager = getattr(self.server, "addon_manager", None)
             if manager is None:
-                self._send_json(503, {"error": "Add-on manager is unavailable."})
+                detail = getattr(self.server, "addon_manager_error", "")
+                self._send_json(503, {
+                    "error": "Add-on manager is unavailable. Check renderer.log for the startup error.",
+                    "detail": detail,
+                })
                 return
             runtime = self._runtime_state()
             integrations = {}
             if runtime is not None:
                 with runtime.lock:
                     integrations = dict(runtime.integrations)
-            self._send_json(200, manager.list_addons(integrations))
+            try:
+                self._send_json(200, manager.list_addons(integrations))
+            except Exception as error:
+                self._send_json(500, {
+                    "error": f"Could not enumerate add-ons: {type(error).__name__}: {error}"
+                })
             return
         if path == "/v1/source/state":
             runtime = self._runtime_state()
@@ -2010,7 +2034,7 @@ class RingAPIHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
 
         addon_manager = getattr(self.server, "addon_manager", None)
-        if (path == "/v1/addons/register"):
+        if path == "/v1/addons/register":
             if addon_manager is None:
                 self._send_json(503, {"error": "Add-on manager is unavailable."})
                 return
@@ -2029,6 +2053,21 @@ class RingAPIHandler(BaseHTTPRequestHandler):
                 self._send_json(200, result)
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError, PermissionError, OSError) as error:
                 self._send_json(400, {"error": str(error)})
+            return
+
+        if path == "/v1/addons/heartbeat":
+            if addon_manager is None:
+                self._send_json(503, {"error": "Add-on manager is unavailable."})
+                return
+            try:
+                payload = self._read_json()
+                if not isinstance(payload, dict):
+                    raise ValueError("Heartbeat body must be an object.")
+                addon_id = str(payload.get("addon_id", ""))
+                token = self.headers.get("X-Rubber-Ring-Addon-Token", "")
+                self._send_json(200, addon_manager.heartbeat(addon_id, token))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, PermissionError, OSError) as error:
+                self._send_json(403, {"error": str(error)})
             return
 
         addon_match = re.fullmatch(r"/addons/([a-z0-9-]+)/(start|stop|config)", path)
@@ -2664,11 +2703,17 @@ class RubberRingFollower:
         self.get_async_key_state.restype = ctypes.c_short
 
         self.runtime_state = None
+        self.runtime_state_error = ""
         self.addon_manager = None
+        self.addon_manager_error = ""
         self.addon_auto_start_thread: threading.Thread | None = None
+
+        # Profile/renderer diagnostics must not take down the independent add-on
+        # manager. Keep both startup paths isolated so a corrupt profile file
+        # cannot make the whole Add-ons panel show as unavailable.
         try:
-            if RuntimeState is None or ProfileStore is None or AddonManager is None:
-                raise RuntimeError(f"Add-on components could not be imported: {ADDON_IMPORT_ERROR!r}")
+            if RuntimeState is None or ProfileStore is None:
+                raise RuntimeError(f"Shared runtime modules could not be imported: {RUNTIME_IMPORT_ERROR!r}")
             profile_path = APP_DATA_DIR / "obs_profiles.json"
             had_profile_file = profile_path.exists()
             profiles = ProfileStore(profile_path)
@@ -2685,13 +2730,21 @@ class RubberRingFollower:
                     },
                 })
             self.runtime_state = RuntimeState(profiles)
+        except Exception as error:
+            self.runtime_state_error = f"{type(error).__name__}: {error}"
+            self._write_renderer_log(f"Shared renderer runtime unavailable: {self.runtime_state_error}")
+
+        try:
+            if AddonManager is None:
+                raise RuntimeError(f"Add-on manager could not be imported: {ADDON_MANAGER_IMPORT_ERROR!r}")
             self.addon_manager = AddonManager(
                 Path(sys.argv[0]).resolve().parent,
                 APP_DATA_DIR / "addons",
                 f"http://{API_HOST}:{API_PORT}",
             )
         except Exception as error:
-            self._write_renderer_log(f"Add-on manager unavailable: {type(error).__name__}: {error}")
+            self.addon_manager_error = f"{type(error).__name__}: {error}"
+            self._write_renderer_log(f"Add-on manager unavailable: {self.addon_manager_error}")
 
         self.current_text = DEFAULT_TEXT
         self.current_color = DEFAULT_COLOR
@@ -3121,6 +3174,8 @@ class RubberRingFollower:
 
         self.http_server.runtime_state = self.runtime_state  # type: ignore[attr-defined]
         self.http_server.addon_manager = self.addon_manager  # type: ignore[attr-defined]
+        self.http_server.addon_manager_error = self.addon_manager_error  # type: ignore[attr-defined]
+        self.http_server.runtime_state_error = self.runtime_state_error  # type: ignore[attr-defined]
 
         self.server_thread = threading.Thread(
             target=self.http_server.serve_forever,

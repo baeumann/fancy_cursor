@@ -116,6 +116,8 @@ Build output folders are `dist/obs-companion`, `dist/scheduler-addon`, `dist/aud
 
 GitHub Actions builds Windows, Linux and macOS add-on binaries and validates the expected release files before publishing. The main overlay remains Windows-focused; non-Windows main builds are experimental compile checks. The native `obs/native_plugin` folder is an experimental libobs prototype and is not required for the Browser Source integration described above.
 
+The workflow `retry-unstarted-macos.yml` handles a known GitHub-hosted macOS runner allocation issue. It retries the workflow (up to four additional attempts) only when a macOS job is marked cancelled before running any steps, and only when no job has a real build-failure conclusion. It does not change ARM64 targeting or hide compiler errors. GitHub has reported that this allocation issue can affect multiple macOS labels, so changing `macos-latest` to another label is not a dependable fix.
+
 ## Tests
 
 ```powershell

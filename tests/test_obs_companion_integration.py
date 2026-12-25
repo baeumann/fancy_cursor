@@ -126,6 +126,17 @@ class OBSBrowserSourceProvisioningTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "not a Browser Source"):
             module.add_browser_source({"host": "localhost", "port": 4455})
 
+    def test_obs_client_connection_argument_logs_are_redacted(self):
+        module = load_companion_with_fake_obs(lambda **_kwargs: None)
+        logger = module.logging.getLogger("obsws_python")
+        previous = logger.level
+        try:
+            logger.setLevel(module.logging.INFO)
+            module.configure_obs_client_logging()
+            self.assertEqual(logger.level, module.logging.WARNING)
+        finally:
+            logger.setLevel(previous)
+
     def test_companion_default_points_to_base_api_only(self):
         class FakeClient:
             def __init__(self, **kwargs):
@@ -187,6 +198,28 @@ class OBSBrowserSourceProvisioningTests(unittest.TestCase):
         }, StopAfterFirstRetry())
 
         self.assertEqual(statuses, ["connecting", "reconnecting", "stopped"])
+
+    def test_missing_obs_password_is_reported_as_needs_credentials(self):
+        def auth_error_client(**_kwargs):
+            raise RuntimeError("authentication enabled but no password provided")
+
+        module = load_companion_with_fake_obs(auth_error_client)
+        statuses = []
+        module.set_integration = lambda _cfg, status: statuses.append(status)
+
+        class StopAfterFirstRetry:
+            def __init__(self):
+                self.stopped = False
+            def is_set(self):
+                return self.stopped
+            def wait(self, _seconds):
+                self.stopped = True
+                return True
+
+        module.run_forever({
+            "host": "127.0.0.1", "port": 4455, "password": "", "api_url": "http://127.0.0.1:8765"
+        }, StopAfterFirstRetry())
+        self.assertEqual(statuses, ["connecting", "needs-credentials", "stopped"])
 
     def test_missing_obs_dependency_has_a_clear_startup_error(self):
         module = load_companion_with_fake_obs(lambda **_kwargs: None)

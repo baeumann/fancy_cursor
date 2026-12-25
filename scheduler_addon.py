@@ -13,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 import signal
+import sys
 import threading
 import time
 from urllib.error import URLError
@@ -69,7 +70,9 @@ def run(api_url: str, config: dict) -> int:
         LOG.error("Rubber Ring API did not report a healthy status.")
         return 2
 
+    LOG.info("Connected to Rubber Ring API at %s.", api_url)
     register_addon(ADDON_MANIFEST, api_url=api_url, addon_id="scheduler")
+
     while not STOP.is_set():
         try:
             result = request_json(api_url, "/alerts/claim-due", {})
@@ -84,6 +87,14 @@ def run(api_url: str, config: dict) -> int:
     return 0
 
 
+def create_log_handlers(log_file: Path, stream=None) -> list[logging.Handler]:
+    """Create persistent file logging plus visible output for manual launches."""
+    handlers: list[logging.Handler] = [logging.FileHandler(log_file, encoding="utf-8")]
+    if stream is not None:
+        handlers.append(logging.StreamHandler(stream))
+    return handlers
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Rubber Ring Reminder Scheduler add-on")
     parser.add_argument("--api-url", default=os.getenv("RUBBER_RING_BASE_URL", "http://127.0.0.1:8765"))
@@ -91,8 +102,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--log-file", type=Path, default=Path.home() / ".rubber_ring" / "scheduler.log")
     args = parser.parse_args(argv)
     args.log_file.parent.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
-                        handlers=[logging.FileHandler(args.log_file, encoding="utf-8")])
+    # The Scheduler is packaged with a console for manual diagnostics. Mirror
+    # logs to stderr so launching the EXE from cmd.exe never looks like a blank
+    # or unresponsive process. AddonManager uses CREATE_NO_WINDOW when it owns
+    # the process, so this does not create an extra window in normal use.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+                        handlers=create_log_handlers(args.log_file, sys.stderr), force=True)
+    LOG.info("Starting Reminder Scheduler.")
     signal.signal(signal.SIGTERM, lambda *_: STOP.set())
     if hasattr(signal, "SIGINT"):
         signal.signal(signal.SIGINT, lambda *_: STOP.set())

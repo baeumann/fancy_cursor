@@ -16,6 +16,16 @@ SPEC.loader.exec_module(scheduler)
 
 
 class SchedulerAddonTests(unittest.TestCase):
+    def test_manual_scheduler_launch_has_visible_console_logging(self):
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            handlers = scheduler.create_log_handlers(Path(tmp) / "scheduler.log", io.StringIO())
+            self.assertEqual(len(handlers), 2)
+            self.assertIsInstance(handlers[0], scheduler.logging.FileHandler)
+            self.assertIsInstance(handlers[1], scheduler.logging.StreamHandler)
+            for handler in handlers:
+                handler.close()
+
     def test_interval_is_clamped(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"

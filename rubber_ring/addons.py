@@ -4,7 +4,6 @@ The manifest only describes how a component is discovered and launched.
 Each running add-on contributes its own settings/actions to the main web UI by
 calling the registration endpoint through ``rubber_ring.addon_sdk``.
 """
-"""
 from __future__ import annotations
 
 import copy
@@ -23,6 +22,7 @@ from typing import Any
 ADDON_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 SETTING_KEY = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 ACTION_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+HEARTBEAT_TIMEOUT_SECONDS = 15.0
 SETTING_TYPES = {"text", "password", "number", "checkbox", "select", "json"}
 
 # This list is a launcher catalogue, not a settings manifest. UI controls are
@@ -66,8 +66,21 @@ class AddonManager:
         self._processes: dict[str, subprocess.Popen] = {}
         self._last_errors: dict[str, str] = {}
         self._registration_tokens: dict[str, str] = {}
+        self._last_heartbeat: dict[str, float] = {}
         self._addons = self._load_manifest(manifest_path)
-        self._load_cached_schemas()
+        # Runtime-contributed controls are deliberately not restored from the
+        # previous process. They are live capabilities and must disappear when
+        # the contributing add-on exits or stops heartbeating. User values live
+        # separately in each add-on's config file and are retained.
+        self._catalogue_schemas = {
+            addon_id: {
+                "name": descriptor.get("name", addon_id),
+                "description": descriptor.get("description", ""),
+                "settings": copy.deepcopy(descriptor.get("settings", [])),
+                "actions": copy.deepcopy(descriptor.get("actions", [])),
+            }
+            for addon_id, descriptor in self._addons.items()
+        }
 
     def _load_manifest(self, manifest_path: str | Path | None) -> dict[str, dict[str, Any]]:
         candidates = []
@@ -92,14 +105,17 @@ class AddonManager:
             if not ADDON_ID.fullmatch(addon_id):
                 continue
             descriptor = copy.deepcopy(item)
+            # The catalogue describes how to launch an add-on. Its controls are
+            # always supplied by the live process through register_runtime().
             schema = self._sanitize_ui_schema({
                 "name": descriptor.get("name", addon_id),
                 "description": descriptor.get("description", ""),
-                "settings": descriptor.get("settings", []),
-                "actions": descriptor.get("actions", []),
+                "settings": [],
+                "actions": [],
             })
             descriptor.update(schema)
             descriptor["schema_revision"] = 0
+            descriptor["registered"] = False
             result[addon_id] = descriptor
         return result or {item["id"]: copy.deepcopy(item) for item in BUILTIN_ADDONS}
 
@@ -179,19 +195,6 @@ class AddonManager:
     def _schema_path(self, addon_id: str) -> Path:
         return self.config_dir / "registrations" / f"{addon_id}.json"
 
-    def _load_cached_schemas(self) -> None:
-        for addon_id, descriptor in self._addons.items():
-            try:
-                stored = json.loads(self._schema_path(addon_id).read_text(encoding="utf-8"))
-                if not isinstance(stored, dict):
-                    continue
-                schema = self._sanitize_ui_schema(stored)
-            except (OSError, json.JSONDecodeError, ValueError, TypeError):
-                continue
-            descriptor.update(schema)
-            descriptor["schema_revision"] = int(stored.get("schema_revision", 1))
-            descriptor["registered"] = True
-
     def register_runtime(self, addon_id: str, token: str, manifest: dict[str, Any]) -> dict[str, Any]:
         """Accept a UI schema only from the currently launched add-on process."""
         with self._lock:
@@ -204,6 +207,7 @@ class AddonManager:
             descriptor.update(schema)
             descriptor["schema_revision"] = previous_revision + 1
             descriptor["registered"] = True
+            self._last_heartbeat[addon_id] = time.monotonic()
             path = self._schema_path(addon_id)
             path.parent.mkdir(parents=True, exist_ok=True)
             persisted = {**schema, "schema_revision": descriptor["schema_revision"]}
@@ -225,6 +229,45 @@ class AddonManager:
             if changed:
                 self._write_config(addon_id, config)
             return {"registered": True, "addon_id": addon_id, "schema_revision": descriptor["schema_revision"]}
+
+    def heartbeat(self, addon_id: str, token: str) -> dict[str, Any]:
+        """Refresh the liveness lease for a currently registered add-on."""
+        with self._lock:
+            self._descriptor(addon_id)
+            expected = self._registration_tokens.get(addon_id, "")
+            if not expected or not token or not hmac.compare_digest(expected, token):
+                raise PermissionError("Add-on heartbeat token is invalid or expired.")
+            descriptor = self._addons[addon_id]
+            if not descriptor.get("registered"):
+                raise PermissionError("Add-on has not registered its control schema.")
+            self._last_heartbeat[addon_id] = time.monotonic()
+            return {"ok": True, "addon_id": addon_id}
+
+    def _deactivate_runtime(self, addon_id: str) -> None:
+        """Remove controls/actions contributed by an add-on that is no longer live."""
+        descriptor = self._addons.get(addon_id)
+        if descriptor is None:
+            return
+        was_registered = bool(descriptor.get("registered"))
+        base = self._catalogue_schemas.get(addon_id, {})
+        descriptor.update(copy.deepcopy(base))
+        descriptor["registered"] = False
+        if was_registered:
+            descriptor["schema_revision"] = int(descriptor.get("schema_revision", 0) or 0) + 1
+        self._last_heartbeat.pop(addon_id, None)
+        self._registration_tokens.pop(addon_id, None)
+        # Delete only the cached UI schema; retain the user config (passwords,
+        # toggles, values) so the add-on can restore it when started again.
+        try:
+            self._schema_path(addon_id).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _expire_stale_registrations(self) -> None:
+        now = time.monotonic()
+        for addon_id in list(self._last_heartbeat):
+            if now - self._last_heartbeat.get(addon_id, 0.0) > HEARTBEAT_TIMEOUT_SECONDS:
+                self._deactivate_runtime(addon_id)
 
     def _descriptor(self, addon_id: str) -> dict[str, Any]:
         try:
@@ -339,49 +382,43 @@ class AddonManager:
         descriptor = self._descriptor(addon_id)
         config = config or self._read_config(addon_id)
         result = copy.deepcopy(config)
-        for field in descriptor.get("settings", []):
-            if isinstance(field, dict) and field.get("secret"):
-                key = str(field.get("key")); result[key] = ""; result[f"{key}_set"] = bool(config.get(key))
+        secret_keys = {
+            str(field.get("key")) for field in descriptor.get("settings", [])
+            if isinstance(field, dict) and field.get("secret")
+        }
+        # Secrets remain redacted even while their add-on is disconnected and
+        # its dynamic schema has been removed from the visible UI.
+        secret_keys.update(
+            key for key in config
+            if any(marker in str(key).lower() for marker in ("password", "token", "secret", "api_key", "client_secret"))
+        )
+        for key in secret_keys:
+            if key in config:
+                result[key] = ""
+                result[f"{key}_set"] = bool(config.get(key))
         return result
 
     def _executable(self, descriptor: dict[str, Any]) -> Path | None:
         executable = descriptor.get("binary") if os.name == "nt" else descriptor.get("binary_unix", descriptor.get("binary"))
-        if not executable:
-            return None
+        if not executable: return None
         binary_name = Path(str(executable)).name
-        candidates = [
-            self.install_dir / executable,
-            self.install_dir / descriptor.get("legacy_folder", "") / binary_name,
-            self.install_dir / binary_name,
-            self.install_dir / "dist" / executable,
-            self.source_dir / "dist" / executable,
-        ]
+        candidates = [self.install_dir / executable, self.install_dir / descriptor.get("legacy_folder", "") / binary_name,
+                      self.install_dir / binary_name, self.install_dir / "dist" / executable, self.source_dir / "dist" / executable]
         for candidate in candidates:
-            if candidate.is_file():
-                return candidate.resolve()
-
-        # GitHub release assets use platform-qualified filenames (for example
-        # RubberRingOBSCompanion-windows-X64.exe). Accept an extracted asset
-        # beside the base application as well as the normal build subfolder.
+            if candidate.is_file(): return candidate.resolve()
         stem = Path(binary_name).stem
-        if os.name == "nt":
-            patterns = (f"{stem}-windows-*.exe",)
-        elif sys.platform == "darwin":
-            patterns = (f"{stem}-macos-*",)
-        else:
-            patterns = (f"{stem}-linux-*",)
+        if os.name == "nt": patterns = (f"{stem}-windows-*.exe",)
+        elif sys.platform == "darwin": patterns = (f"{stem}-macos-*",)
+        else: patterns = (f"{stem}-linux-*",)
         for pattern in patterns:
             for candidate in sorted(self.install_dir.glob(pattern)):
-                if not candidate.is_file() or candidate.name.endswith((".zip", ".tar.gz", ".sha256")):
-                    continue
-                if os.name != "nt" and not os.access(candidate, os.X_OK):
-                    continue
+                if not candidate.is_file() or candidate.name.endswith((".zip", ".tar.gz", ".sha256")): continue
+                if os.name != "nt" and not os.access(candidate, os.X_OK): continue
                 return candidate.resolve()
         return None
 
     def _is_available(self, descriptor: dict[str, Any]) -> bool:
-        if self._executable(descriptor) is not None:
-            return True
+        if self._executable(descriptor) is not None: return True
         source_relative = descriptor.get("source")
         source = self.source_dir / str(source_relative) if source_relative else None
         runtime_name = Path(sys.executable).stem.lower()
@@ -419,9 +456,9 @@ class AddonManager:
         process = self._processes.get(addon_id); running = process is not None and process.poll() is None
         if process is not None and not running:
             code = process.poll(); self._processes.pop(addon_id, None)
-            self._registration_tokens.pop(addon_id, None)
             if code not in (0, None) and addon_id not in self._last_errors:
                 self._last_errors[addon_id] = self._tail(self._log_path(addon_id)) or f"Process exited with code {code}."
+            self._deactivate_runtime(addon_id)
         return {"running": running, "pid": process.pid if running and process is not None else None,
                 "last_error": self._last_errors.get(addon_id)}
 
@@ -436,20 +473,22 @@ class AddonManager:
     def list_addons(self, integrations: dict[str, Any] | None = None) -> dict[str, Any]:
         integrations = integrations or {}; items = []
         with self._lock:
+            self._expire_stale_registrations()
             for addon_id, descriptor in self._addons.items():
                 process = self._process_status(addon_id)
+                registered = bool(descriptor.get("registered")) and addon_id in self._last_heartbeat
                 integration = integrations.get(addon_id, {}) if isinstance(integrations, dict) else {}
                 items.append({
                     "id": addon_id, "name": descriptor.get("name", addon_id),
                     "description": descriptor.get("description", ""),
-                    "settings": copy.deepcopy(descriptor.get("settings", [])),
-                    "actions": copy.deepcopy(descriptor.get("actions", [])),
+                    "settings": copy.deepcopy(descriptor.get("settings", [])) if registered else [],
+                    "actions": copy.deepcopy(descriptor.get("actions", [])) if registered else [],
                     "schema_revision": int(descriptor.get("schema_revision", 0) or 0),
-                    "registered": bool(descriptor.get("registered", False)),
+                    "registered": registered,
                     "config": self.public_config(addon_id),
                     "running": process["running"], "pid": process["pid"],
                     "last_error": process["last_error"],
-                    "integration_status": integration.get("status") if isinstance(integration, dict) else None,
+                    "integration_status": integration.get("status") if registered and isinstance(integration, dict) else None,
                     "installed": self._is_available(descriptor),
                 })
         return {"addons": items}
@@ -485,7 +524,7 @@ class AddonManager:
                 except subprocess.TimeoutExpired:
                     process.kill(); process.wait(timeout=2)
             self._processes.pop(addon_id, None)
-            self._registration_tokens.pop(addon_id, None)
+            self._deactivate_runtime(addon_id)
             return self._process_status(addon_id)
 
     def run_action(self, addon_id: str, action_id: str) -> dict[str, Any]:

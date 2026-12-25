@@ -43,12 +43,28 @@ class AddonManagerTests(unittest.TestCase):
         self.manager.close()
         self.tmp.cleanup()
 
-    def test_settings_schema_is_exposed_to_base_control_panel(self):
+    def register_demo(self):
+        _command, env, _cwd = self.manager._command("demo-addon")
+        schema = {
+            "name": "Demo Add-on", "description": "A test add-on",
+            "settings": [
+                {"key": "host", "label": "Host", "type": "text", "default": "localhost"},
+                {"key": "port", "label": "Port", "type": "number", "default": 1234, "min": 1, "max": 65535},
+                {"key": "password", "label": "Password", "type": "password", "default": "", "secret": True},
+                {"key": "enabled", "label": "Enabled", "type": "checkbox", "default": True},
+                {"key": "rules", "label": "Rules", "type": "json", "default": {}},
+            ],
+            "actions": [{"id": "setup", "label": "Setup", "args": ["--setup"]}],
+        }
+        self.manager.register_runtime("demo-addon", env["RUBBER_RING_ADDON_REGISTRATION_TOKEN"], schema)
+
+    def test_manifest_catalogue_does_not_show_controls_before_addon_connects(self):
         response = self.manager.list_addons()
         addon = response["addons"][0]
         self.assertEqual(addon["id"], "demo-addon")
-        self.assertEqual([field["key"] for field in addon["settings"]], ["host", "port", "password", "enabled", "rules"])
-        self.assertEqual(addon["config"]["host"], "localhost")
+        self.assertEqual(addon["settings"], [])
+        self.assertEqual(addon["actions"], [])
+        self.assertFalse(addon["registered"])
         self.assertFalse(addon["running"])
 
     def test_addons_contribute_controls_only_after_runtime_registration(self):
@@ -82,23 +98,55 @@ class AddonManagerTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.manager.register_runtime("demo-addon", "wrong-token", {"name": "Injected", "settings": [], "actions": []})
 
-    def test_runtime_registration_persists_schema_between_base_app_restarts(self):
+    def test_runtime_controls_do_not_survive_base_app_restart_but_config_does(self):
         _command, env, _cwd = self.manager._command("demo-addon")
         schema = {"name": "Demo Controls", "description": "Runtime controls", "settings": [
             {"key": "enabled", "label": "Enabled", "type": "checkbox", "default": True}
         ], "actions": []}
         self.manager.register_runtime("demo-addon", env["RUBBER_RING_ADDON_REGISTRATION_TOKEN"], schema)
+        self.manager.save_config("demo-addon", {"settings": {"enabled": False}})
         self.manager.close()
         next_manager = AddonManager(self.root, self.root / "user", "http://127.0.0.1:8765", self.manifest)
         try:
             addon = next_manager.list_addons()["addons"][0]
-            self.assertTrue(addon["registered"])
-            self.assertEqual(addon["name"], "Demo Controls")
-            self.assertEqual(addon["config"]["enabled"], True)
+            self.assertFalse(addon["registered"])
+            self.assertEqual(addon["settings"], [])
+            self.assertEqual(addon["name"], "Demo Add-on")
+            self.assertTrue(addon["config"]["enabled"] is False)
         finally:
             next_manager.close()
 
+    def test_controls_are_removed_when_heartbeat_expires(self):
+        _command, env, _cwd = self.manager._command("demo-addon")
+        schema = {"name": "Live Demo", "description": "Live", "settings": [
+            {"key": "enabled", "label": "Enabled", "type": "checkbox", "default": True}
+        ], "actions": [{"id": "refresh", "label": "Refresh", "args": []}]}
+        token = env["RUBBER_RING_ADDON_REGISTRATION_TOKEN"]
+        self.manager.register_runtime("demo-addon", token, schema)
+        active = self.manager.list_addons()["addons"][0]
+        self.assertTrue(active["registered"])
+        self.assertEqual(len(active["settings"]), 1)
+        self.manager._last_heartbeat["demo-addon"] -= 20
+        inactive = self.manager.list_addons()["addons"][0]
+        self.assertFalse(inactive["registered"])
+        self.assertEqual(inactive["settings"], [])
+        self.assertEqual(inactive["actions"], [])
+        self.assertEqual(inactive["name"], "Demo Add-on")
+
+    def test_stopped_addon_loses_dynamic_controls_immediately(self):
+        _command, env, _cwd = self.manager._command("demo-addon")
+        schema = {"name": "Live Demo", "description": "Live", "settings": [
+            {"key": "enabled", "label": "Enabled", "type": "checkbox", "default": True}
+        ], "actions": []}
+        token = env["RUBBER_RING_ADDON_REGISTRATION_TOKEN"]
+        self.manager.register_runtime("demo-addon", token, schema)
+        self.manager.stop("demo-addon")
+        addon = self.manager.list_addons()["addons"][0]
+        self.assertFalse(addon["registered"])
+        self.assertEqual(addon["settings"], [])
+
     def test_secret_is_preserved_if_blank_and_redacted_from_panel(self):
+        self.register_demo()
         public = self.manager.save_config("demo-addon", {
             "auto_start": False,
             "settings": {"password": "never-return-this", "host": "127.0.0.1"},
@@ -111,11 +159,25 @@ class AddonManagerTests(unittest.TestCase):
         self.assertEqual(stored["password"], "never-return-this")
         self.assertTrue(public["password_set"])
 
+    def test_secret_is_redacted_even_after_runtime_controls_disappear(self):
+        _command, env, _cwd = self.manager._command("demo-addon")
+        schema = {"name": "Demo", "description": "", "settings": [
+            {"key": "password", "label": "Password", "type": "password", "default": "", "secret": True}
+        ], "actions": []}
+        self.manager.register_runtime("demo-addon", env["RUBBER_RING_ADDON_REGISTRATION_TOKEN"], schema)
+        self.manager.save_config("demo-addon", {"settings": {"password": "hidden-value"}})
+        self.manager._deactivate_runtime("demo-addon")
+        public = self.manager.list_addons()["addons"][0]["config"]
+        self.assertEqual(public["password"], "")
+        self.assertTrue(public["password_set"])
+
     def test_numeric_setting_is_validated(self):
+        self.register_demo()
         with self.assertRaisesRegex(ValueError, "between 1 and 65535"):
             self.manager.save_config("demo-addon", {"settings": {"port": 70000}})
 
     def test_json_setting_requires_an_object(self):
+        self.register_demo()
         with self.assertRaisesRegex(ValueError, "valid JSON"):
             self.manager.save_config("demo-addon", {"settings": {"rules": "{oops"}})
         with self.assertRaisesRegex(ValueError, "JSON object"):
@@ -145,6 +207,7 @@ class AddonManagerTests(unittest.TestCase):
         self.assertTrue(results[0]["skipped"])
 
     def test_action_is_declared_by_manifest_and_receives_setup_argument(self):
+        self.register_demo()
         with patch.object(self.manager, "_command", return_value=(["demo", "--setup"], {}, self.root)) as command, \
              patch("rubber_ring.addons.subprocess.run") as run:
             run.return_value.returncode = 0
