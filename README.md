@@ -1,154 +1,128 @@
-# Rubber Ring — Upgrade Integration Pack
+# Rubber Ring Follower
 
-This is a self-contained integration pack for the next Rubber Ring development cycle. It adds a shared notification/event service, per-monitor profiles, diagnostics, a transparent OBS overlay, an OBS WebSocket companion, a native `libobs` cursor source prototype, and release validation tools.
+Rubber Ring Follower is a Windows desktop cursor overlay with a local browser control panel and optional add-ons for Twitch, chat, audio visualization, OBS Studio and reminders.
 
-**Important repository note:** this pack was prepared without direct access to the existing `baeumann/fancy_cursor` working tree. It is designed to be merged into that repository, not to replace the current application. Existing app files, build scripts and release workflows have not been overwritten. The public repository could not be fetched in this execution environment and no GitHub write connection is active, so this pack has not been committed or merged upstream.
+The project uses **one base application and one loopback API**. Add-ons run as separate processes, but they do not start their own overlay server or web control panel. Each add-on contributes its own settings fields and actions to the base application's **Add-ons** section when its process connects. The launcher catalogue in `addons/manifest.json` only describes how to find and start it.
 
-## What's included
+## Add-ons in the base control panel
 
-- `rubber_ring/events.py` — priority-aware event manager. Events reserve all requested layers atomically; critical/high events can pre-empt lower-priority owners; other conflicts queue; each event retains its `source_id` so one add-on cannot clear another add-on's notifications.
-- `rubber_ring/profiles.py` — individual monitor profiles including desktop origin, monitor/output dimensions, scale, particle density, quality preset, FPS target, ring color and geometry.
-- `rubber_ring/service.py` — loopback-only HTTP service with `/v1/events`, `/v1/position`, `/v1/state`, `/v1/diagnostics`, `/v1/profiles`, and `/v1/health`. It also serves the OBS Browser Source and diagnostics dashboard.
-- `obs/browser_source/index.html` + `overlay-script.js` — transparent WebGL2 shader overlay with a single full-screen draw pass, reused program/VAO, cursor smoothing, ring glow, GPU trail beads, click pulses and notification toast. A Canvas fallback is provided if WebGL2 is unavailable. It renders with real alpha; **do not use a Chroma Key filter**.
-- `obs/browser_source/dashboard.html` — local control panel with diagnostics, per-monitor profile editing, scale/density sliders, quality presets and OBS source URL.
-- `obs/companion.py` — OBS WebSocket v5 listener for stream/record state, scene changes, mute state and replay buffer events.
-- `obs/companion_settings.py` — small Tk settings editor for host, port, password, event mappings, sound toggle and microphone input filter.
-- `obs/native_plugin/` — C++ libobs source module that renders a transparent ring directly in OBS. The Browser Source is the feature-complete option; this native source is an initial ring renderer and still needs an OBS SDK build/load test. The existing desktop application's pyglet/OpenGL rendering loop has not been edited because its working tree was not accessible; the WebGL optimizations here apply to the OBS overlay.
-- `tools/validate_release.py` — fail-closed release asset validation and SHA-256 manifest generation.
-- `.github/workflows/verify-release-assets.yml` — post-publish release validator template.
+Open the Rubber Ring control panel (the app opens it automatically) and scroll to **Add-ons**. Each installed add-on gets the same controls:
 
-## Quick start
+- Start / Stop its separate process.
+- Save its own settings in the base control panel.
+- Choose whether it starts automatically with Rubber Ring.
+- Run add-on-specific actions supplied by the add-on itself at runtime.
+- See whether the process is running, connected, stopped or reporting an error.
 
-Python 3.10+ is required.
+The UI is generated from each add-on's runtime registration schema. It is not hard-coded into the main app or launcher catalogue. Supported setting types are `text`, `password`, `number`, `checkbox`, `select` and `json` (for structured advanced settings). Password values are stored locally, are never returned to the browser UI, and a blank password field retains the saved value.
 
-```bash
-python -m venv .venv
-# Windows: .venv\Scripts\activate
-# Linux/macOS: source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e ".[all]"
-python -m rubber_ring.service
+### OBS Studio Companion
+
+`RubberRingOBSCompanion` is a normal add-on, just like Twitch and the Audio Visualizer. It is a separate executable managed by the generic Add-ons section. Its OBS host, WebSocket port, password, optional microphone filter, notification duration and sound preference are configured there. The **Add / update transparent cursor source** action is also contributed by the OBS process when it registers with the base app.
+
+To use it:
+
+1. In OBS, open **Tools → WebSocket Server Settings**, enable the WebSocket server and set a password.
+2. In Rubber Ring's **Add-ons** section, enter the OBS host, port and password, save the settings, then start **OBS Studio Companion**.
+3. Run **Add / update transparent cursor source**. This inserts a Browser Source called `Rubber Ring Cursor` into the active scene.
+4. Keep that Browser Source background transparent. Do not apply a Chroma Key filter.
+
+The Browser Source URL is `http://127.0.0.1:8765/obs/`. It is served by the **main Rubber Ring application** on the same local server as the control panel and add-on API. The OBS Companion does not start a web server. The Browser Source uses an alpha-transparent WebGL2 renderer with a Canvas fallback; cursor coordinates and button state are supplied by the base application. The companion defines its settings and source-creation action in `obs/companion.py` and registers them after launch.
+
+The companion listens for OBS WebSocket v5 events and posts notifications to the base API. Mappings include stream start/stop/errors, recording start/stop, scene changes, microphone mute/unmute and replay-buffer saves. If OBS is closed or restarted, the companion stays running and retries the connection with a backoff delay.
+
+For a manual Windows diagnostic launch, rebuild the add-on and run it from Command Prompt:
+
+```bat
+cd dist\obs-companion
+RubberRingOBSCompanion.exe --verbose
 ```
 
-The event hub binds only to `127.0.0.1` by default. It should remain loopback-only; do not expose this unauthenticated local API to your LAN or the public internet.
+The diagnostic build uses a visible console when launched manually. If OBS is not available, you should see connection/retry messages and the process should remain running. When launched from the Rubber Ring Add-ons panel, its console is hidden and output is written to the add-on log under the Rubber Ring user-data folder. A direct manual launch does not register UI controls with the base app; start it from the Add-ons panel when you want its settings/actions shown there.
 
-Open the dashboard:
+To rebuild only the companion after changing it:
 
-```text
-http://127.0.0.1:8766/dashboard/
+```powershell
+python build_rubber_ring.py --obs-companion
 ```
 
-Add a **Browser Source** in OBS:
+### Reminder Scheduler
 
-```text
-http://127.0.0.1:8766/obs/
+`RubberRingScheduler` is also a separate add-on executable. The reminder editor and reminder storage stay in the main Rubber Ring control panel; the scheduler process only checks for due reminders through the base API. It does not own a web server, overlay or reminder database. It defines its own polling interval control in `scheduler_addon.py` and registers it after connecting. It is enabled for automatic startup by default and can be stopped or reconfigured like every other add-on.
+
+### Other add-ons
+
+- **Twitch Alerts** — separate Twitch EventSub integration.
+- **Twitch Chat Overlay** — optional chat bubbles, independent of Twitch Alerts.
+- **Audio Visualizer** — optional audio spectrum overlay.
+
+## One local API
+
+The main application serves its control panel, add-on management endpoints, reminder endpoint, diagnostics, monitor profiles and OBS Browser Source from `http://127.0.0.1:8765/`. No add-on opens a second listener.
+
+Useful routes for add-on developers:
+
+- `GET /health` — base application health.
+- `GET /addons` — add-on list, contributed settings schema and process state.
+- `POST /addons/{id}/config` — save settings and the automatic-start preference.
+- `POST /addons/{id}/start` and `POST /addons/{id}/stop` — manage an add-on process.
+- `POST /addons/{id}/actions/{action}` — execute an action declared in that add-on's manifest.
+- `POST /v1/events` — submit a priority-aware, source-owned notification.
+- `DELETE /v1/events?source_id={id}` — clear only that source's notifications.
+- `POST /v1/position` — update cursor coordinates and button state.
+- `GET /v1/state`, `GET /v1/profiles`, `GET /v1/diagnostics` — read shared state and diagnostics.
+- `POST /alerts/claim-due` — claim due reminders (used by the Reminder Scheduler).
+
+The API binds to loopback. Do not expose it to a LAN or the public internet without adding authentication and access controls.
+
+## Add-on developer contract
+
+See [`addons/README.md`](addons/README.md) for the launcher catalogue, runtime registration protocol, contributed settings UI, action buttons, process arguments, configuration file handling and shared API contract. The intended pattern is:
+
+1. Keep the add-on as its own executable/process.
+2. Add only its launch metadata to `addons/manifest.json`.
+3. Define its own `ADDON_MANIFEST` settings/actions beside its implementation.
+4. Call `register_addon(ADDON_MANIFEST)` when the add-on starts.
+5. Read its settings file and use the base API for events or shared state.
+6. Do not create a second overlay server or separate configuration web app.
+
+The base app passes `--api-url`, `--config` and `--log-file` to add-ons marked `pass_config: true`. It also sets `RUBBER_RING_BASE_URL`, `RUBBER_RING_ADDON_ID`, `RUBBER_RING_ADDON_CONFIG`, `RUBBER_RING_ADDON_REGISTRATION_TOKEN` and `RUBBER_RING_ADDON_REGISTER_URL`. The registration token is unique to the running process; the add-on SDK uses it to send its UI schema to the base app. One-shot actions receive the same launch context plus their action-specific arguments.
+
+## Build
+
+Build the main app and all add-ons:
+
+```powershell
+python build_rubber_ring.py
 ```
 
-Set its dimensions to the active profile's OBS output width/height (for example 1920 × 1080). Keep the Browser Source background transparent. Do not add a color-key filter. Enable **Control audio via OBS** on the Browser Source if you want its generated notification chimes routed into the stream. Browser Source autoplay/audio policy can still vary by OBS/CEF version. The service must stay running while the Browser Source is in use.
+Build only the main desktop application:
 
-The service starts a `pynput` cursor hook automatically when available. If cursor permissions are unavailable, start it with `--no-cursor-hook` and send position events from the main app using the client shown below.
-
-## Connecting the existing Rubber Ring application
-
-Add this package to the project and call the client from the existing cursor update / event-dispatch code. These calls are additive; keep the current overlay renderer and UI until the new pipeline has been verified.
-
-```python
-from rubber_ring.client import RubberRingClient
-
-rr = RubberRingClient()
-
-# From the cursor tracker (desktop coordinates, not browser-relative coordinates):
-rr.update_position(cursor_x, cursor_y, display="left-4k", profile_id="left-4k")
-
-# From an add-on or reminder/event handler:
-rr.send_event(
-    "twitch.raid",
-    source_id="twitch-addon",
-    priority="critical",
-    layers={"ring": True, "horizontal": True, "pixel": True,
-            "particles": True, "toast": True},
-    duration=8,
-    text="A Twitch raid just arrived!",
-    sound="success",
-)
-
-# Clear only this add-on's events; other sources are untouched:
-rr.clear_events("twitch-addon")
+```powershell
+python build_rubber_ring.py --main-only
 ```
 
-The event format accepts `priority`: `critical`, `high`, `normal`, or `low`; `duration`: 0.1–300 seconds; `layers`: a map of layer names to booleans; `text`; optional `sound`; and a required `source_id`. Events reserve all enabled layers together, which prevents half-rendered multi-layer notifications. The central manager arbitrates conflicts and expires events automatically.
+Build an individual add-on:
 
-For the best integration, replace direct add-on calls that clear global overlay state with `send_event(...)` and source-scoped `clear_events(source_id)`. Do not let add-ons manipulate overlay layer visibility directly once the shared manager is adopted.
-
-## Multi-monitor profiles
-
-Create a profile in the dashboard and set:
-
-- `monitor.x/y` to the display's virtual-desktop origin (negative values are valid for displays left or above the primary monitor).
-- `monitor.width/height` to that display's desktop resolution.
-- `output.width/height` to the OBS source/canvas dimensions.
-- independent `scale`, `cursor_offset_x/y`, `particle_density`, `visualizer_scale`, `quality`, `target_fps`, `ring_color`, and ring geometry. `visualizer_scale` is exposed for the existing audio-visualizer add-on to consume when it is wired into the main project.
-
-When the main app posts cursor positions, pass the matching `profile_id` when known. Otherwise, the service selects a configured profile from the cursor position and virtual-desktop bounds; if configured monitor rectangles overlap, it prefers the currently active profile. Available quality presets target 30, 60, 120 or up to 240 FPS; these are targets, not performance guarantees.
-
-Profiles are stored in `~/.rubber_ring/profiles.json` (or the path passed with `--profile-file`).
-
-## OBS Companion
-
-Enable **Tools → WebSocket Server Settings** in OBS, set a password, and keep the default local port `4455` unless you have a reason to change it. Then run:
-
-```bash
-python obs/companion_settings.py
-python obs/companion.py
+```powershell
+python build_rubber_ring.py --obs-companion
+python build_rubber_ring.py --scheduler
+python build_rubber_ring.py --audio-visualizer
+python build_rubber_ring.py --twitch-addon
+python build_rubber_ring.py --twitch-chat
 ```
 
-The companion listens for OBS WebSocket v5 events and posts them into the shared event manager. It does not need to control scenes or start/stop streams. Supported mappings include streaming started/stopped/error, recording started/stopped, program scene changed, microphone mute/unmute and replay buffer saved. The microphone input field can be left blank to observe all inputs, or set to the exact OBS input name.
+Build output folders are `dist/obs-companion`, `dist/scheduler-addon`, `dist/audio-visualizer`, `dist/twitch-addon` and `dist/twitch-chat-addon`. For a local folder-based Windows deployment, put those add-on folders beside `RubberRingFollower.exe`. The manager also recognizes platform-qualified add-on executable filenames when an individual GitHub release asset has been extracted beside the main executable.
 
-The companion config is saved to `~/.rubber_ring/obs_companion.json`. OBS WebSocket callbacks depend on the OBS version and enabled event subscriptions; verify the event list against the installed OBS version before shipping a production mapping.
+GitHub Actions builds Windows, Linux and macOS add-on binaries and validates the expected release files before publishing. The main overlay remains Windows-focused; non-Windows main builds are experimental compile checks. The native `obs/native_plugin` folder is an experimental libobs prototype and is not required for the Browser Source integration described above.
 
-## Native OBS source
-
-The Browser Source is the ready-to-use stream overlay. The native source in `obs/native_plugin/` is a separate `libobs` module named **Rubber Ring Cursor**. It subscribes to UDP on loopback port `8767`, where the local service forwards cursor coordinates, and draws a premultiplied-alpha-free RGBA ring texture. See `obs/native_plugin/README.md` for CMake build instructions.
-
-The native source currently renders the cursor ring only. For particles, click ripples and notification toasts, use the Browser Source; those features are not duplicated in the first native module. Do not add both to the same OBS scene unless you want two cursor rings.
-
-## Diagnostics
-
-The dashboard and `/v1/diagnostics` report API health, request count, renderer mode, Browser Source FPS (when the browser renderer reports it), active layers, active/queued notifications, connected integrations and the last error. This gives add-ons a shared place to publish their status; post `POST /v1/integrations` with an `integration_id` and status.
+The workflow `retry-unstarted-macos.yml` handles a known GitHub-hosted macOS runner allocation issue. It retries the workflow (up to four additional attempts) only when a macOS job is marked cancelled before running any steps, and only when no job has a real build-failure conclusion. It does not change ARM64 targeting or hide compiler errors. GitHub has reported that this allocation issue can affect multiple macOS labels, so changing `macos-latest` to another label is not a dependable fix.
 
 ## Tests
 
-```bash
-python -m unittest discover -s tests -v
+```powershell
+python -m pytest -q
+python -m py_compile rubber_ring_web.pyw scheduler_addon.py obs/companion.py build_rubber_ring.py
 ```
 
-The tests cover event arbitration, pre-emption, layer independence, source-scoped clearing, expiry, monitor profile persistence and local API behavior.
-
-## Release validation
-
-The manifest is intentionally strict. The release builder must create all assets listed in `release-manifest.json` for each target, including the main application, OBS Companion executable, native OBS plugin package and platform-independent integration package. Build the companion executable after installing the optional OBS dependency (for example with PyInstaller):
-
-```bash
-python -m pip install .[obs] pyinstaller
-pyinstaller --onefile --name RubberRingOBSCompanion obs/companion.py
-```
-
-Generate version metadata using:
-
-```bash
-python tools/generate_build_info.py --version 1.2.0 --output dist/BUILD_INFO.json
-python tools/validate_release.py --dir dist --platform windows-x64
-```
-
-Use `linux-x64`, `macos-arm64`, or `all` for the other validation targets. Validation fails if any declared artifact is absent or empty and writes `SHA256SUMS.txt` for the validated assets. The included GitHub workflow is a post-publish integrity check: it detects incomplete releases and uploads checksums, but it cannot unpublish an already-published release. To prevent incomplete publication, add the same `python tools/validate_release.py ...` command to the existing release job **before** its `gh release create/upload` step. Merge the validation step with the repository's actual build workflow rather than replacing the platform build jobs.
-
-## Integration order recommended
-
-1. Merge and test `EventManager` + `RubberRingClient`; adapt the current main app event handlers to publish through the shared hub.
-2. Connect cursor position updates and test profiles with mixed-resolution monitors, including negative desktop origins.
-3. Add the OBS Browser Source and verify alpha over bright, dark and moving footage; remove chroma-key filters.
-4. Connect the OBS Companion and verify each event mapping with the matching OBS WebSocket version.
-5. Build/load-test the native libobs module against each supported OBS platform/version.
-6. Add the new artifacts to the existing Windows/Linux/macOS build workflow and enable fail-closed release validation.
-
-Do not remove the old overlay path until the new pipeline has passed the multi-monitor, reconnect, shutdown and release smoke tests.
+Unit tests cover the add-on manager, settings redaction and validation, shared runtime, scheduler polling, OBS Browser Source setup and release validation. A real OBS WebSocket connection and a Windows Nuitka executable build should still be smoke-tested on their target machines before publishing a release.

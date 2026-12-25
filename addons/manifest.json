@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "addons": [
+    {
+      "id": "obs-companion",
+      "name": "OBS Studio Companion",
+      "description": "Connects to OBS and sends stream, recording, scene and microphone events to Rubber Ring. The transparent Browser Source is served by the main Rubber Ring app.",
+      "binary": "obs-companion/RubberRingOBSCompanion.exe",
+      "binary_unix": "obs-companion/RubberRingOBSCompanion.bin",
+      "source": "obs/companion.py",
+      "legacy_folder": "obs-companion",
+      "auto_start": false,
+      "hide_console": true,
+      "pass_config": true
+    },
+    {
+      "id": "scheduler",
+      "name": "Reminder Scheduler",
+      "description": "Runs reminder checks as a separate add-on. The reminder editor stays in the main Rubber Ring control panel.",
+      "binary": "scheduler-addon/RubberRingScheduler.exe",
+      "binary_unix": "scheduler-addon/RubberRingScheduler.bin",
+      "source": "scheduler_addon.py",
+      "legacy_folder": "scheduler-addon",
+      "auto_start": true,
+      "hide_console": true,
+      "pass_config": true
+    },
+    {
+      "id": "audio-visualizer",
+      "name": "Audio Visualizer",
+      "description": "Optional audio spectrum visualizer for the cursor overlay.",
+      "binary": "audio-visualizer/RubberRingAudioVisualizer.exe",
+      "binary_unix": "audio-visualizer/RubberRingAudioVisualizer.bin",
+      "source": "audio_visualizer.py",
+      "legacy_folder": "audio-visualizer",
+      "auto_start": false,
+      "hide_console": false,
+      "pass_config": true
+    },
+    {
+      "id": "twitch-alerts",
+      "name": "Twitch Alerts",
+      "description": "Connects Twitch EventSub alerts to Rubber Ring.",
+      "binary": "twitch-addon/RubberRingTwitchAddon.exe",
+      "binary_unix": "twitch-addon/RubberRingTwitchAddon.bin",
+      "source": "twitch_auth.py",
+      "legacy_folder": "twitch-addon",
+      "auto_start": false,
+      "hide_console": false,
+      "pass_config": true
+    },
+    {
+      "id": "twitch-chat",
+      "name": "Twitch Chat Overlay",
+      "description": "Optional Twitch chat bubbles beside the cursor. This is independent of Twitch Alerts.",
+      "binary": "twitch-chat-addon/RubberRingTwitchChat.exe",
+      "binary_unix": "twitch-chat-addon/RubberRingTwitchChat.bin",
+      "source": "twitch_chat_overlay.py",
+      "legacy_folder": "twitch-chat-addon",
+      "auto_start": false,
+      "hide_console": false,
+      "pass_config": true
+    }
+  ]
+}

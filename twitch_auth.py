@@ -25,6 +25,8 @@ import sys
 import urllib.error
 import urllib.request
 
+from rubber_ring.addon_sdk import register_addon
+
 try:
     from twitchAPI.eventsub.websocket import EventSubWebsocket
     from twitchAPI.helper import first
@@ -275,12 +277,14 @@ class ProtectedTokenStorageHelper(UserAuthenticationStorageHelper):
 
 def get_twitch_config() -> dict[str, str]:
     saved = load_saved_config()
+    addon_settings = load_addon_settings()
+    configured_channel = str(addon_settings.get("channel", "")).strip()
     config = {
         "client_id": os.getenv("TWITCH_CLIENT_ID", saved.get("client_id", "")).strip(),
         "client_secret": os.getenv(
             "TWITCH_CLIENT_SECRET", saved.get("client_secret", "")
         ).strip(),
-        "channel": os.getenv("TWITCH_CHANNEL", saved.get("channel", ""))
+        "channel": os.getenv("TWITCH_CHANNEL", configured_channel or saved.get("channel", ""))
         .strip()
         .lstrip("@"),
     }
@@ -337,6 +341,29 @@ except ValueError:
 ENABLE_SOUNDS = os.getenv("RUBBER_RING_ENABLE_SOUNDS", "true").strip().lower() in {
     "1", "true", "yes", "on"
 }
+
+ADDON_MANIFEST = {
+    "name": "Twitch Alerts",
+    "description": "Twitch EventSub notifications for follows, subscriptions, cheers, raids and channel point redemptions.",
+    "settings": [
+        {"key": "channel", "label": "Twitch channel", "type": "text", "default": "", "max_length": 64},
+        {"key": "alert_duration", "label": "Alert duration (seconds)", "type": "number", "default": 6, "min": 0.5, "max": 60, "step": 0.5},
+        {"key": "enable_sounds", "label": "Enable notification sounds", "type": "checkbox", "default": True},
+    ],
+    "actions": [{"id": "test-alert", "label": "Send test alert", "description": "Sends a test alert through the main Rubber Ring overlay.", "args": ["--test-alert"]}],
+}
+
+
+def load_addon_settings(path: str | None = None) -> dict[str, object]:
+    raw_path = path or os.getenv("RUBBER_RING_ADDON_CONFIG", "")
+    if not raw_path:
+        return {}
+    config_path = Path(raw_path)
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 SCOPES = [
     AuthScope.MODERATOR_READ_FOLLOWERS,
@@ -550,13 +577,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--test-alert", action="store_true", help="Send a sample alert to Rubber Ring and exit.")
     parser.add_argument("--check-api", action="store_true", help="Check the local Rubber Ring API and exit.")
     parser.add_argument("--api-url", default=RING_BASE_URL, help="Rubber Ring API base URL.")
+    parser.add_argument("--config", default=os.getenv("RUBBER_RING_ADDON_CONFIG", ""), help="Base-app add-on settings file.")
+    parser.add_argument("--log-file", default="", help="Base-app add-on log path.")
     return parser
 
 
 async def main(argv: list[str] | None = None) -> int:
-    global ALERT_DURATION, RING_BASE_URL
+    global ALERT_DURATION, RING_BASE_URL, ENABLE_SOUNDS
     args = build_parser().parse_args(argv)
     RING_BASE_URL = args.api_url.rstrip("/")
+    addon_settings = load_addon_settings(args.config)
+    try:
+        ALERT_DURATION = max(0.5, min(float(addon_settings.get("alert_duration", ALERT_DURATION)), 60.0))
+    except (TypeError, ValueError):
+        pass
+    if "enable_sounds" in addon_settings:
+        ENABLE_SOUNDS = bool(addon_settings["enable_sounds"])
+    if addon_settings.get("channel"):
+        os.environ["TWITCH_CHANNEL"] = str(addon_settings["channel"])
+    register_addon(ADDON_MANIFEST, api_url=RING_BASE_URL, addon_id="twitch-alerts")
 
     if args.check_api:
         if check_ring_health():

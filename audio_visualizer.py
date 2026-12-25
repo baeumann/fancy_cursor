@@ -22,12 +22,35 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from rubber_ring.addon_sdk import register_addon
+
 APP_VERSION = "1.0.0"
 DEFAULT_API = "http://127.0.0.1:8765"
 SAMPLE_RATE = 48_000
 BLOCK_SIZE = 2_048
 MIN_FREQUENCY = 55.0
 MAX_FREQUENCY = 14_000.0
+
+ADDON_MANIFEST = {
+    "name": "Audio Visualizer",
+    "description": "Captures system or microphone audio and draws a spectrum beside the cursor.",
+    "settings": [
+        {"key": "source", "label": "Audio source", "type": "select", "default": "system", "options": [
+            {"value": "system", "label": "System output"}, {"value": "microphone", "label": "Microphone / input device"}
+        ]},
+        {"key": "device", "label": "Device name (optional)", "type": "text", "default": "", "max_length": 200},
+        {"key": "columns", "label": "Spectrum columns", "type": "number", "default": 24, "min": 12, "max": 32, "step": 1},
+        {"key": "rows", "label": "Spectrum height", "type": "number", "default": 12, "min": 4, "max": 16, "step": 1},
+        {"key": "sensitivity", "label": "Sensitivity", "type": "number", "default": 3.0, "min": 0.2, "max": 20, "step": 0.1},
+        {"key": "fps", "label": "Update rate (FPS)", "type": "number", "default": 20, "min": 5, "max": 30, "step": 1},
+        {"key": "color", "label": "Low-frequency color", "type": "text", "default": "#00FFAA", "max_length": 7},
+        {"key": "accent_color", "label": "Mid-frequency color", "type": "text", "default": "#37BFFF", "max_length": 7},
+        {"key": "peak_color", "label": "High-frequency color", "type": "text", "default": "#FF4BC8", "max_length": 7},
+        {"key": "offset_x", "label": "Horizontal offset", "type": "number", "default": 150, "min": -1000, "max": 1000, "step": 1},
+        {"key": "offset_y", "label": "Vertical offset", "type": "number", "default": 90, "min": -1000, "max": 1000, "step": 1},
+    ],
+    "actions": [{"id": "list-devices", "label": "List available audio devices", "description": "Prints the available capture devices to the add-on log.", "args": ["--list-devices"]}],
+}
 
 
 class VisualizerError(RuntimeError):
@@ -337,6 +360,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--diagnose", action="store_true", help="Check audio imports, devices and the Rubber Ring API, then exit.")
     parser.add_argument("--no-pause-on-error", action="store_true", help="Do not wait for a key after an error.")
     parser.add_argument("--api-url", default=DEFAULT_API, help=f"Rubber Ring API URL (default: {DEFAULT_API}).")
+    parser.add_argument("--config", default=os.getenv("RUBBER_RING_ADDON_CONFIG", ""), help="Base-app add-on settings file.")
+    parser.add_argument("--log-file", default="", help="Base-app add-on log path (stdout/stderr are captured by the manager).")
     parser.add_argument("--columns", type=int, default=24, help="Spectrum columns (12–32, default: 24).")
     parser.add_argument("--rows", type=int, default=12, help="Bar height in cells (4–16, default: 12).")
     parser.add_argument("--sensitivity", type=float, default=3.0, help="Audio sensitivity multiplier (0.2–20, default: 3).")
@@ -431,6 +456,16 @@ def run_capture(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.config:
+        try:
+            stored = json.loads(Path(args.config).read_text(encoding="utf-8"))
+            if isinstance(stored, dict):
+                for key in ("source", "device", "columns", "rows", "sensitivity", "fps", "color", "accent_color", "peak_color", "offset_x", "offset_y"):
+                    if key in stored:
+                        setattr(args, key, stored[key])
+        except (OSError, json.JSONDecodeError):
+            pass
+    register_addon(ADDON_MANIFEST, api_url=args.api_url, addon_id="audio-visualizer")
     if not 12 <= args.columns <= 32:
         parser.error("--columns must be between 12 and 32.")
     if not 4 <= args.rows <= 16:

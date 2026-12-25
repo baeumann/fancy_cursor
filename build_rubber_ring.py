@@ -2,11 +2,12 @@
 """Build Rubber Ring Follower with Nuitka for the current host platform.
 
 Usage (from the folder containing this file):
-    python build_rubber_ring.py                    # build all four executables
+    python build_rubber_ring.py                    # build all five executables
     python build_rubber_ring.py --main-only        # build only the desktop overlay
     python build_rubber_ring.py --twitch-addon     # build the Twitch alerts connector
     python build_rubber_ring.py --twitch-chat      # build the optional chat overlay connector
     python build_rubber_ring.py --audio-visualizer # build only the audio visualizer
+    python build_rubber_ring.py --obs-companion    # build the OBS WebSocket companion
 
 The main app uses a batched Pyglet/OpenGL renderer when available and keeps
 its original Tk canvas as an automatic fallback.
@@ -66,6 +67,17 @@ AUDIO_VISUALIZER_SOURCE_FILE = SCRIPT_DIR / "audio_visualizer.py"
 AUDIO_VISUALIZER_APP_NAME = "RubberRingAudioVisualizer"
 AUDIO_VISUALIZER_PRODUCT_NAME = "Rubber Ring Audio Visualizer"
 AUDIO_VISUALIZER_DIST_DIR = DIST_DIR / "audio-visualizer"
+OBS_COMPANION_SOURCE_FILE = SCRIPT_DIR / "obs" / "companion.py"
+OBS_COMPANION_APP_NAME = "RubberRingOBSCompanion"
+OBS_COMPANION_PRODUCT_NAME = "Rubber Ring OBS Companion"
+OBS_COMPANION_FILE_DESCRIPTION = "OBS WebSocket integration for Rubber Ring Follower"
+OBS_COMPANION_VERSION = "1.8.0"
+OBS_COMPANION_DIST_DIR = DIST_DIR / "obs-companion"
+SCHEDULER_SOURCE_FILE = SCRIPT_DIR / "scheduler_addon.py"
+SCHEDULER_APP_NAME = "RubberRingScheduler"
+SCHEDULER_PRODUCT_NAME = "Rubber Ring Reminder Scheduler"
+SCHEDULER_FILE_DESCRIPTION = "Reminder scheduling add-on for Rubber Ring Follower"
+SCHEDULER_DIST_DIR = DIST_DIR / "scheduler-addon"
 
 
 def run(command: list[str], *, description: str) -> None:
@@ -165,6 +177,8 @@ def clean_previous_output() -> None:
             TWITCH_DIST_DIR.resolve(),
             TWITCH_CHAT_DIST_DIR.resolve(),
             AUDIO_VISUALIZER_DIST_DIR.resolve(),
+            OBS_COMPANION_DIST_DIR.resolve(),
+            SCHEDULER_DIST_DIR.resolve(),
         }:
             continue
         print(f"[build] Removing previous build output: {child}", flush=True)
@@ -232,6 +246,7 @@ def make_twitch_command(*, host: str, version: str) -> list[str]:
         "--file-description=" + TWITCH_FILE_DESCRIPTION,
         "--include-package=twitchAPI",
         "--include-package-data=certifi",
+        "--include-package=rubber_ring",
         "--show-progress",
         "--assume-yes-for-downloads",
         "--remove-output",
@@ -344,6 +359,7 @@ def make_twitch_chat_command(*, host: str, version: str) -> list[str]:
         "--file-description=" + TWITCH_CHAT_FILE_DESCRIPTION,
         "--include-package=twitchAPI",
         "--include-package-data=certifi",
+        "--include-package=rubber_ring",
         "--show-progress",
         "--assume-yes-for-downloads",
         "--remove-output",
@@ -491,6 +507,7 @@ def make_audio_visualizer_command(*, host: str, version: str) -> list[str]:
         "--include-package-data=soundcard",
         "--include-package=numpy",
         "--include-package=cffi",
+        "--include-package=rubber_ring",
         "--show-progress",
         "--assume-yes-for-downloads",
         "--remove-output",
@@ -558,6 +575,173 @@ def build_audio_visualizer(*, host: str, version: str, skip_install: bool) -> in
     return 0
 
 
+def ensure_obs_companion_dependency(*, skip_install: bool) -> None:
+    """Install the pinned OBS WebSocket v5 client used by the companion."""
+    check = subprocess.run(
+        [
+            sys.executable, "-c",
+            "from importlib.metadata import version; "
+            f"assert version('obsws-python') == '{OBS_COMPANION_VERSION}'",
+        ],
+        cwd=SCRIPT_DIR,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if check.returncode == 0:
+        return
+    install = f'"{sys.executable}" -m pip install "obsws-python=={OBS_COMPANION_VERSION}"'
+    if skip_install:
+        raise SystemExit(
+            f"obsws-python {OBS_COMPANION_VERSION} is not installed. Install it with: {install}"
+        )
+    run(
+        [sys.executable, "-m", "pip", "install", "--upgrade", f"obsws-python=={OBS_COMPANION_VERSION}"],
+        description=f"Installing OBS WebSocket client {OBS_COMPANION_VERSION}",
+    )
+
+
+def clean_obs_companion_output() -> None:
+    if OBS_COMPANION_DIST_DIR.exists():
+        print(f"[build] Removing previous {OBS_COMPANION_DIST_DIR}", flush=True)
+        shutil.rmtree(OBS_COMPANION_DIST_DIR)
+    OBS_COMPANION_DIST_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def make_obs_companion_command(*, host: str, version: str) -> list[str]:
+    """Create a one-file executable with visible manual diagnostics.
+
+    AddonManager still launches this executable without a console window on
+    Windows, while direct Command Prompt launches remain attached and readable.
+    """
+    output_name = OBS_COMPANION_APP_NAME + (".exe" if host == "windows" else ".bin")
+    command = [
+        sys.executable, "-m", "nuitka", "--mode=onefile",
+        "--output-dir=" + str(OBS_COMPANION_DIST_DIR),
+        "--output-filename=" + output_name,
+        "--product-name=" + OBS_COMPANION_PRODUCT_NAME,
+        "--file-description=" + OBS_COMPANION_FILE_DESCRIPTION,
+        "--include-package=obsws_python",
+        "--include-package=websocket",
+        "--include-package=rubber_ring",
+        "--show-progress", "--assume-yes-for-downloads", "--remove-output",
+    ]
+    if host == "windows":
+        command.extend([
+            # A console makes manual launches diagnosable and keeps the CMD
+            # session attached. The base app still hides managed add-ons with
+            # CREATE_NO_WINDOW when it starts them from the control panel.
+            "--windows-console-mode=force",
+            "--product-version=" + version,
+            "--file-version=" + version,
+        ])
+    command.append(str(OBS_COMPANION_SOURCE_FILE))
+    return command
+
+
+def find_obs_companion_artifact(*, host: str) -> Path | None:
+    name = OBS_COMPANION_APP_NAME + (".exe" if host == "windows" else ".bin")
+    expected = OBS_COMPANION_DIST_DIR / name
+    if expected.is_file():
+        return expected
+    return next((item for item in OBS_COMPANION_DIST_DIR.rglob(name) if item.is_file()), None)
+
+
+def build_obs_companion(*, host: str, version: str, skip_install: bool) -> int:
+    """Build the optional OBS Companion executable used by the main app's plug-in card."""
+    if not OBS_COMPANION_SOURCE_FILE.is_file():
+        print(f"ERROR: Missing {OBS_COMPANION_SOURCE_FILE}", file=sys.stderr)
+        return 2
+    print("=" * 68)
+    print(" Rubber Ring Follower - OBS Companion build")
+    print("=" * 68)
+    print(f"Host:    {platform.system()} ({sys.platform})")
+    print(f"Python:  {sys.executable}")
+    print(f"Source:  {OBS_COMPANION_SOURCE_FILE}")
+    print(f"Version: {version}")
+    try:
+        ensure_nuitka(skip_install=skip_install)
+        ensure_obs_companion_dependency(skip_install=skip_install)
+        clean_obs_companion_output()
+        run(
+            make_obs_companion_command(host=host, version=version),
+            description=f"Compiling OBS Companion for {platform.system()}",
+        )
+    except subprocess.CalledProcessError as error:
+        print(f"\nERROR: OBS Companion build failed with exit code {error.returncode}.", file=sys.stderr)
+        return error.returncode or 1
+    except (OSError, RuntimeError) as error:
+        print(f"\nERROR: {error}", file=sys.stderr)
+        return 1
+
+    artifact = find_obs_companion_artifact(host=host)
+    if artifact is None:
+        print(f"ERROR: OBS Companion executable was not found inside {OBS_COMPANION_DIST_DIR}.", file=sys.stderr)
+        return 1
+    print("\nOBS COMPANION BUILD SUCCESSFUL")
+    print(f"Artifact: {artifact}")
+    print("Place RubberRingOBSCompanion.exe beside RubberRingFollower.exe or in its obs-companion folder.")
+    print(f"Output directory: {OBS_COMPANION_DIST_DIR}")
+    return 0
+
+
+
+def clean_scheduler_output() -> None:
+    if SCHEDULER_DIST_DIR.exists():
+        print(f"[build] Removing previous {SCHEDULER_DIST_DIR}", flush=True)
+        shutil.rmtree(SCHEDULER_DIST_DIR)
+    SCHEDULER_DIST_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def make_scheduler_command(*, host: str, version: str) -> list[str]:
+    """Build the reminder timer as a quiet, independent add-on process."""
+    output_name = SCHEDULER_APP_NAME + (".exe" if host == "windows" else ".bin")
+    command = [
+        sys.executable, "-m", "nuitka", "--mode=onefile",
+        "--output-dir=" + str(SCHEDULER_DIST_DIR),
+        "--output-filename=" + output_name,
+        "--product-name=" + SCHEDULER_PRODUCT_NAME,
+        "--file-description=" + SCHEDULER_FILE_DESCRIPTION,
+        "--include-package=rubber_ring",
+        "--show-progress", "--assume-yes-for-downloads", "--remove-output",
+    ]
+    if host == "windows":
+        command.extend([
+            "--windows-console-mode=force",
+            "--product-version=" + version,
+            "--file-version=" + version,
+        ])
+    command.append(str(SCHEDULER_SOURCE_FILE))
+    return command
+
+
+def build_scheduler_addon(*, host: str, version: str, skip_install: bool) -> int:
+    """Build the scheduler without adding another server or UI process."""
+    if not SCHEDULER_SOURCE_FILE.is_file():
+        print(f"ERROR: Missing {SCHEDULER_SOURCE_FILE}", file=sys.stderr)
+        return 2
+    try:
+        ensure_nuitka(skip_install=skip_install)
+        clean_scheduler_output()
+        run(make_scheduler_command(host=host, version=version),
+            description=f"Compiling Reminder Scheduler add-on for {platform.system()}")
+    except subprocess.CalledProcessError as error:
+        print(f"\nERROR: Reminder Scheduler build failed with exit code {error.returncode}.", file=sys.stderr)
+        return error.returncode or 1
+    except (OSError, RuntimeError) as error:
+        print(f"\nERROR: {error}", file=sys.stderr)
+        return 1
+
+    name = SCHEDULER_APP_NAME + (".exe" if host == "windows" else ".bin")
+    artifact = SCHEDULER_DIST_DIR / name
+    if not artifact.is_file():
+        print(f"ERROR: Reminder Scheduler executable not found: {artifact}", file=sys.stderr)
+        return 1
+    print("\nREMINDER SCHEDULER ADD-ON BUILD SUCCESSFUL")
+    print(f"Artifact: {artifact}")
+    return 0
+
+
 def make_command(
     *,
     host: str,
@@ -589,6 +773,9 @@ def make_command(
         "--include-module=gpu_renderer",
         "--include-package=pyglet",
         "--include-package-data=pyglet",
+        "--include-package=rubber_ring",
+        "--include-data-dir=" + str(SCRIPT_DIR / "obs" / "browser_source") + "=obs/browser_source",
+        "--include-data-file=" + str(SCRIPT_DIR / "addons" / "manifest.json") + "=addons/manifest.json",
         "--output-dir=" + str(DIST_DIR),
         "--output-filename=" + output_name,
         "--product-name=" + PRODUCT_NAME,
@@ -845,7 +1032,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Build all Rubber Ring Follower executables for the current host OS. "
-            "With no target option, the main app, Twitch alerts, optional Twitch chat and audio visualizer are built."
+            "With no target option, the main app and all optional add-ons are built."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -853,7 +1040,7 @@ def main() -> int:
     targets.add_argument(
         "--all",
         action="store_true",
-        help="Build all four executables (this is also the default).",
+        help="Build the main app and all five optional add-ons (this is also the default).",
     )
     targets.add_argument(
         "--main-only",
@@ -875,11 +1062,21 @@ def main() -> int:
         action="store_true",
         help="Build only twitch_chat_overlay.py as a separate one-file console executable.",
     )
+    targets.add_argument(
+        "--obs-companion",
+        action="store_true",
+        help="Build only the optional OBS WebSocket Companion executable.",
+    )
+    targets.add_argument(
+        "--scheduler",
+        action="store_true",
+        help="Build only the independent reminder scheduler add-on.",
+    )
     packaging_mode = parser.add_mutually_exclusive_group()
     packaging_mode.add_argument(
         "--standalone",
         action="store_true",
-        help="Use a folder-based distribution for the main app (the Windows default).",
+        help="Use a folder-based distribution for the main app (Windows defaults to one EXE).",
     )
     packaging_mode.add_argument(
         "--onefile",
@@ -921,14 +1118,22 @@ def main() -> int:
     if args.onefile and host != "windows":
         parser.error("--onefile is an opt-in Windows packaging mode only.")
 
-    # No target selector means build all four. --all is an explicit alias.
-    build_all = not (args.main_only or args.twitch_addon or args.audio_visualizer or args.twitch_chat)
-    selected_targets = (
-        ["main", "twitch", "twitch-chat", "audio"] if build_all
-        else (["main"] if args.main_only
-              else (["twitch"] if args.twitch_addon
-                    else (["twitch-chat"] if args.twitch_chat else ["audio"])))
-    )
+    # No target selector means build the main app and every optional add-on.
+    build_all = not (args.main_only or args.twitch_addon or args.audio_visualizer or args.twitch_chat or args.obs_companion or args.scheduler)
+    if build_all:
+        selected_targets = ["main", "twitch", "twitch-chat", "audio", "obs", "scheduler"]
+    elif args.main_only:
+        selected_targets = ["main"]
+    elif args.twitch_addon:
+        selected_targets = ["twitch"]
+    elif args.twitch_chat:
+        selected_targets = ["twitch-chat"]
+    elif args.obs_companion:
+        selected_targets = ["obs"]
+    elif args.scheduler:
+        selected_targets = ["scheduler"]
+    else:
+        selected_targets = ["audio"]
 
     if selected_targets != ["main"] and (args.standalone or args.onefile or args.debug_console):
         if not build_all:
@@ -981,6 +1186,24 @@ def main() -> int:
         if result != 0:
             return result
 
+    if "obs" in selected_targets:
+        result = build_obs_companion(
+            host=host,
+            version=args.version,
+            skip_install=args.skip_install,
+        )
+        if result != 0:
+            return result
+
+    if "scheduler" in selected_targets:
+        result = build_scheduler_addon(
+            host=host,
+            version=args.version,
+            skip_install=args.skip_install,
+        )
+        if result != 0:
+            return result
+
     print("\n" + "=" * 68)
     print(" ALL REQUESTED BUILDS COMPLETED SUCCESSFULLY")
     print("=" * 68)
@@ -989,6 +1212,10 @@ def main() -> int:
     print(f"Output directory: {DIST_DIR}")
     if "twitch-chat" in selected_targets:
         print(f"Optional Twitch chat executable: {TWITCH_CHAT_DIST_DIR}")
+    if "obs" in selected_targets:
+        print(f"OBS Companion executable: {OBS_COMPANION_DIST_DIR}")
+    if "scheduler" in selected_targets:
+        print(f"Reminder Scheduler executable: {SCHEDULER_DIST_DIR}")
     if host != "windows" and "main" in selected_targets:
         print("Note: the main overlay is an experimental compile-only artifact on this platform.")
     return 0

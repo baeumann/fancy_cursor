@@ -18,6 +18,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from rubber_ring.addon_sdk import register_addon
+
 try:
     from twitchAPI.eventsub.websocket import EventSubWebsocket
     from twitchAPI.helper import first
@@ -39,6 +41,18 @@ APP_NAME = "RubberRingTwitchChat"
 RING_BASE_URL = os.getenv("RUBBER_RING_BASE_URL", "http://127.0.0.1:8765").rstrip("/")
 REQUEST_TIMEOUT = 4
 DEFAULT_MESSAGE_DURATION = 15.0
+ADDON_MANIFEST = {
+    "name": "Twitch Chat Overlay",
+    "description": "Shows recent Twitch chat messages as bubbles beside the cursor.",
+    "settings": [
+        {"key": "channel", "label": "Twitch channel", "type": "text", "default": "", "max_length": 64},
+        {"key": "duration", "label": "Message duration (seconds)", "type": "number", "default": 15, "min": 2, "max": 120, "step": 1},
+    ],
+    "actions": [
+        {"id": "test-message", "label": "Show test chat message", "description": "Displays a sample chat bubble.", "args": ["--test-message"]},
+        {"id": "clear-chat", "label": "Clear visible chat", "description": "Removes all visible Twitch chat bubbles.", "args": ["--clear-chat"]},
+    ],
+}
 CHAT_TOKEN_FILE = APP_DATA_DIR / "twitch_chat_user_token.json"
 CHAT_SCOPES = [AuthScope.USER_READ_CHAT]
 
@@ -195,6 +209,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Optional Twitch chat bubbles beside the Rubber Ring cursor."
     )
     parser.add_argument("--api-url", default=RING_BASE_URL, help="Rubber Ring local API URL.")
+    parser.add_argument("--config", default=os.getenv("RUBBER_RING_ADDON_CONFIG", ""), help="Base-app add-on settings file.")
+    parser.add_argument("--log-file", default="", help="Base-app add-on log path.")
     parser.add_argument("--channel", default="", help="Override the channel stored in Twitch settings.")
     parser.add_argument(
         "--duration", type=float, default=DEFAULT_MESSAGE_DURATION,
@@ -210,6 +226,15 @@ async def main(argv: list[str] | None = None) -> int:
     global RING_BASE_URL
     args = build_parser().parse_args(argv)
     RING_BASE_URL = args.api_url.rstrip("/")
+    if args.config:
+        try:
+            stored = json.loads(Path(args.config).read_text(encoding="utf-8"))
+            if isinstance(stored, dict):
+                args.channel = str(stored.get("channel", args.channel) or args.channel)
+                args.duration = float(stored.get("duration", args.duration))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
+    register_addon(ADDON_MANIFEST, api_url=RING_BASE_URL, addon_id="twitch-chat")
 
     if not 2 <= args.duration <= 120:
         LOGGER.error("--duration must be between 2 and 120 seconds.")

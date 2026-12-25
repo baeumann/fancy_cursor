@@ -19,6 +19,7 @@ from pathlib import Path
 import queue
 import re
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -44,6 +45,19 @@ try:
     import winsound
 except ImportError:  # pragma: no cover - only available on Windows
     winsound = None
+
+# Add-ons are independent processes. The base app owns the only HTTP server,
+# the shared event state and the extension points used by add-on settings UI.
+try:
+    from rubber_ring.addons import AddonManager
+    from rubber_ring.profiles import ProfileStore
+    from rubber_ring.service import RuntimeState
+    ADDON_IMPORT_ERROR: Exception | None = None
+except Exception as addon_import_error:  # pragma: no cover - damaged optional package
+    AddonManager = None  # type: ignore[assignment,misc]
+    ProfileStore = None  # type: ignore[assignment,misc]
+    RuntimeState = None  # type: ignore[assignment,misc]
+    ADDON_IMPORT_ERROR = addon_import_error
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +108,9 @@ OUTLINE_OFFSETS = (
 # Local web server. It is intentionally bound to loopback only.
 API_HOST = "127.0.0.1"
 API_PORT = 8765
+VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+VK_MBUTTON = 0x04
 
 # Persist reminders in the user's writable application-data directory.
 APP_DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "RubberRingFollower"
@@ -351,30 +368,6 @@ class AlertStore:
         return due
 
 
-class AlertScheduler:
-    """Checks reminders once per second without blocking the UI thread."""
-
-    def __init__(self, store: AlertStore) -> None:
-        self.store = store
-        self.stop_event = threading.Event()
-        self.thread = threading.Thread(
-            target=self._run,
-            name="RubberRingAlertScheduler",
-            daemon=True,
-        )
-
-    def start(self) -> None:
-        self.thread.start()
-
-    def stop(self) -> None:
-        self.stop_event.set()
-
-    def _run(self) -> None:
-        while not self.stop_event.wait(1.0):
-            for alert in self.store.claim_due(datetime.now()):
-                update_queue.put({"action": "alert", "alert": alert})
-
-
 alert_store = AlertStore(ALERTS_FILE)
 
 
@@ -621,6 +614,24 @@ HTML_UI = r"""<!DOCTYPE html>
     textarea:focus { border-color: #00ffaa; box-shadow: 0 0 0 2px rgb(0 255 170 / 12%); }
     .small-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
     .small-grid label { margin-top: 10px; }
+    #addons-list { display: grid; gap: 12px; margin-top: 16px; }
+    .addon-item { padding: 15px; border: 1px solid #394249; border-radius: 11px; background: #22282d; }
+    .addon-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .addon-name { margin: 0; font-size: .96rem; font-weight: 700; }
+    .addon-state { color: #9da8af; font-size: .76rem; white-space: nowrap; }
+    .addon-state.running { color: #9fffd8; }
+    .addon-state.error { color: #ff8585; }
+    .addon-description { margin: 7px 0 10px; color: #aab3bb; font-size: .82rem; line-height: 1.45; }
+    .addon-settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+    .addon-settings .wide { grid-column: 1 / -1; }
+    .addon-settings label { margin-top: 10px; }
+    .addon-check { display: flex; align-items: center; gap: 9px; margin: 12px 0 0; color: #c2c9cf; font-size: .83rem; }
+    .addon-check input { flex: 0 0 auto; width: 17px; min-height: 17px; height: 17px; margin: 0; accent-color: #00ffaa; }
+    .addon-message { min-height: 1.2em; margin-top: 9px; color: #9da8af; font-size: .78rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .addon-message.error { color: #ff8585; }
+    .addon-actions { margin-top: 10px; }
+    .addon-actions button { min-height: 34px; padding: 7px 10px; font-size: .8rem; }
+    @media (max-width: 460px) { .addon-settings { grid-template-columns: 1fr; } .addon-settings .wide { grid-column: auto; } }
     .help { margin: 8px 0 0; color: #9da8af; font-size: .79rem; line-height: 1.45; }
     @media (max-width: 460px) {
       body { padding: 18px 10px 36px; }
@@ -659,6 +670,16 @@ HTML_UI = r"""<!DOCTYPE html>
         <button class="secondary" id="scale-auto" type="button">Use automatic scale</button>
       </div>
       <div id="scale-status" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="card" aria-label="Add-ons">
+      <div class="section-heading">
+        <h2>Add-ons</h2>
+        <span class="count" id="addons-count">Loading…</span>
+      </div>
+      <p class="subtle">Start optional integrations here and configure them in one place. Add-ons contribute their settings to this panel; they do not need a separate web server or settings window.</p>
+      <div id="addons-list" aria-live="polite"></div>
+      <div class="addon-message" id="addons-message" role="status" aria-live="polite"></div>
     </section>
 
     <section class="card">
@@ -975,6 +996,170 @@ HTML_UI = r"""<!DOCTYPE html>
     overlayScale.addEventListener('change', () => applyOverlayScale(false));
     document.getElementById('scale-auto').addEventListener('click', () => applyOverlayScale(true));
 
+    const addonsList = document.getElementById('addons-list');
+    const addonsCount = document.getElementById('addons-count');
+    const addonsMessage = document.getElementById('addons-message');
+    let lastAddonSignature = '';
+
+    function escapeHtml(value) {
+      return String(value ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[char]));
+    }
+
+    function addonFieldHtml(field, config) {
+      const key = String(field.key || '');
+      const label = escapeHtml(field.label || key);
+      const value = config[key] ?? field.default ?? '';
+      const wide = field.wide || field.type === 'password' ? 'wide' : '';
+      if (field.type === 'checkbox') {
+        return `<label class="addon-check ${wide}"><input type="checkbox" data-addon-setting="${escapeHtml(key)}" ${value ? 'checked' : ''}> ${label}</label>`;
+      }
+      if (field.type === 'select') {
+        const options = (field.options || []).map(option => {
+          const optionValue = String(option.value ?? '');
+          return `<option value="${escapeHtml(optionValue)}" ${optionValue === String(value) ? 'selected' : ''}>${escapeHtml(option.label ?? optionValue)}</option>`;
+        }).join('');
+        return `<div class="${wide}"><label>${label}<select data-addon-setting="${escapeHtml(key)}">${options}</select></label></div>`;
+      }
+      if (field.type === 'json') {
+        const jsonValue = typeof value === 'string' ? value : JSON.stringify(value ?? {}, null, 2);
+        return `<div class="wide"><label>${label}<textarea rows="7" spellcheck="false" data-addon-setting="${escapeHtml(key)}" data-addon-setting-type="json">${escapeHtml(jsonValue)}</textarea></label></div>`;
+      }
+      const inputType = field.type === 'password' ? 'password' : (field.type === 'number' ? 'number' : 'text');
+      const inputValue = field.type === 'password' ? '' : value;
+      const placeholder = field.type === 'password' && config[`${key}_set`] ? 'Saved — leave blank to keep' : '';
+      const attrs = [
+        field.min !== undefined ? `min="${escapeHtml(field.min)}"` : '',
+        field.max !== undefined ? `max="${escapeHtml(field.max)}"` : '',
+        field.step !== undefined ? `step="${escapeHtml(field.step)}"` : '',
+        field.max_length !== undefined ? `maxlength="${escapeHtml(field.max_length)}"` : '',
+        placeholder ? `placeholder="${escapeHtml(placeholder)}"` : '',
+        field.secret ? 'autocomplete="new-password"' : 'autocomplete="off"'
+      ].filter(Boolean).join(' ');
+      return `<div class="${wide}"><label>${label}<input type="${inputType}" data-addon-setting="${escapeHtml(key)}" value="${escapeHtml(inputValue)}" ${attrs}></label></div>`;
+    }
+
+    function addonStateLabel(addon) {
+      if (addon.last_error) return ['Error', 'error'];
+      if (addon.running && addon.integration_status === 'connected') return ['Connected', 'running'];
+      if (addon.running && addon.integration_status === 'reconnecting') return ['Reconnecting', 'running'];
+      if (addon.running) return ['Running', 'running'];
+      return [addon.installed ? 'Stopped' : 'Not installed', ''];
+    }
+
+    function renderAddons(items) {
+      addonsCount.textContent = `${items.length} add-ons`;
+      lastAddonSignature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}`).join('|');
+      addonsList.innerHTML = items.map(addon => {
+        const state = addonStateLabel(addon);
+        const fields = (addon.settings || []).map(field => addonFieldHtml(field, addon.config || {})).join('');
+        const actions = (addon.actions || []).map(action =>
+          `<button class="secondary" type="button" data-addon-action="${escapeHtml(action.id)}" data-addon-id="${escapeHtml(addon.id)}">${escapeHtml(action.label || action.id)}</button>`
+        ).join('');
+        const message = addon.last_error || (addon.installed ? '' : 'Executable not found. Build or install this add-on beside Rubber Ring Follower.');
+        return `<article class="addon-item" data-addon-card="${escapeHtml(addon.id)}">
+          <div class="addon-heading"><h3 class="addon-name">${escapeHtml(addon.name)}</h3><span class="addon-state ${state[1]}" data-addon-state>${escapeHtml(state[0])}</span></div>
+          <p class="addon-description">${escapeHtml(addon.description || '')}</p>
+          ${fields ? `<div class="addon-settings">${fields}</div>` : `<div class="addon-description">${addon.registered ? 'This add-on has no configurable controls.' : (addon.running ? 'Waiting for this add-on to register its controls…' : 'Start this add-on to load the controls it provides.')}</div>`}
+          <label class="addon-check"><input type="checkbox" data-addon-auto-start ${addon.config?.auto_start ? 'checked' : ''}> Start automatically with Rubber Ring</label>
+          <div class="controls addon-actions">
+            <button class="primary" type="button" data-addon-command="start" data-addon-id="${escapeHtml(addon.id)}" ${addon.running || !addon.installed ? 'disabled' : ''}>Start</button>
+            <button type="button" data-addon-command="stop" data-addon-id="${escapeHtml(addon.id)}" ${!addon.running ? 'disabled' : ''}>Stop</button>
+            <button class="secondary" type="button" data-addon-command="save" data-addon-id="${escapeHtml(addon.id)}">Save settings</button>
+          </div>
+          ${actions ? `<div class="controls addon-actions">${actions}</div>` : ''}
+          <div class="addon-message ${addon.last_error ? 'error' : ''}" data-addon-message>${escapeHtml(message)}</div>
+        </article>`;
+      }).join('');
+    }
+
+    function updateAddonStatuses(items) {
+      for (const addon of items) {
+        const card = addonsList.querySelector(`[data-addon-card="${CSS.escape(addon.id)}"]`);
+        if (!card) continue;
+        const state = addonStateLabel(addon);
+        const stateNode = card.querySelector('[data-addon-state]');
+        stateNode.textContent = state[0];
+        stateNode.className = `addon-state ${state[1]}`;
+        const start = card.querySelector('[data-addon-command="start"]');
+        const stop = card.querySelector('[data-addon-command="stop"]');
+        if (start) start.disabled = addon.running || !addon.installed;
+        if (stop) stop.disabled = !addon.running;
+        const message = card.querySelector('[data-addon-message]');
+        if (addon.last_error) {
+          message.textContent = addon.last_error;
+          message.classList.add('error');
+        }
+      }
+    }
+
+    async function refreshAddons(render = false) {
+      try {
+        const result = await request('/addons');
+        const items = result.addons || [];
+        const signature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}`).join('|');
+        if (render || signature !== lastAddonSignature) renderAddons(items);
+        else updateAddonStatuses(items);
+      } catch (error) {
+        addonsCount.textContent = 'Unavailable';
+        addonsMessage.textContent = `Could not load add-ons: ${error.message}`;
+        addonsMessage.classList.add('error');
+      }
+    }
+
+    function readAddonSettings(card) {
+      const settings = {};
+      card.querySelectorAll('[data-addon-setting]').forEach(input => {
+        const key = input.dataset.addonSetting;
+        if (input.dataset.addonSettingType === 'json') {
+          try { settings[key] = JSON.parse(input.value || '{}'); }
+          catch (_) { throw new Error(`${key} must contain valid JSON.`); }
+        } else {
+          settings[key] = input.type === 'checkbox' ? input.checked : (input.type === 'number' ? Number(input.value) : input.value);
+        }
+      });
+      return { settings, auto_start: Boolean(card.querySelector('[data-addon-auto-start]')?.checked) };
+    }
+
+    async function saveAddon(card) {
+      const addonId = card.dataset.addonCard;
+      const result = await request(`/addons/${encodeURIComponent(addonId)}/config`, {
+        method: 'POST', body: JSON.stringify(readAddonSettings(card))
+      });
+      const password = card.querySelector('[data-addon-setting="password"]');
+      if (password) password.value = '';
+      return result;
+    }
+
+    addonsList.addEventListener('click', async event => {
+      const button = event.target.closest('button[data-addon-id]');
+      if (!button) return;
+      const addonId = button.dataset.addonId;
+      const card = addonsList.querySelector(`[data-addon-card="${CSS.escape(addonId)}"]`);
+      const message = card?.querySelector('[data-addon-message]');
+      button.disabled = true;
+      if (message) { message.textContent = 'Working…'; message.classList.remove('error'); }
+      try {
+        const command = button.dataset.addonCommand;
+        let saveResult = null;
+        if (command === 'save' || command === 'start' || button.dataset.addonAction) saveResult = await saveAddon(card);
+        if (command === 'start') await request(`/addons/${encodeURIComponent(addonId)}/start`, { method: 'POST', body: '{}' });
+        else if (command === 'stop') await request(`/addons/${encodeURIComponent(addonId)}/stop`, { method: 'POST', body: '{}' });
+        else if (button.dataset.addonAction) {
+          const action = button.dataset.addonAction;
+          const result = await request(`/addons/${encodeURIComponent(addonId)}/actions/${encodeURIComponent(action)}`, { method: 'POST', body: '{}' });
+          if (message) message.textContent = result.output || result.message || 'Action completed.';
+        } else if (command === 'save' && message) message.textContent = saveResult?.config?._restarted_to_apply_settings ? 'Settings saved; add-on restarted to apply them.' : 'Settings saved.';
+        await refreshAddons(true);
+      } catch (error) {
+        if (message) { message.textContent = error.message; message.classList.add('error'); }
+      } finally {
+        button.disabled = false;
+        await refreshAddons(false);
+      }
+    });
+
     async function loadVisualLayers() {
       try {
         const [horizontal, pixelMap] = await Promise.all([
@@ -1162,7 +1347,7 @@ HTML_UI = r"""<!DOCTYPE html>
     });
 
     document.getElementById('quit-button').addEventListener('click', async () => {
-      if (!window.confirm('Close the cursor ring overlay and stop reminder checks?')) return;
+      if (!window.confirm('Close Rubber Ring and stop its add-ons?')) return;
       try {
         await request('/shutdown', { method: 'POST', body: '{}' });
         setStatus(ringStatus, 'Overlay closed. You can close this tab.');
@@ -1174,6 +1359,8 @@ HTML_UI = r"""<!DOCTYPE html>
     loadAlerts();
     loadVisualLayers();
     loadOverlayScale();
+    refreshAddons(true);
+    setInterval(() => refreshAddons(false), 2500);
   </script>
 </body>
 </html>
@@ -1655,6 +1842,32 @@ class RingAPIHandler(BaseHTTPRequestHandler):
     def _queue_update(self, payload: object) -> None:
         update_queue.put(normalize_update_payload(payload))
 
+    def _runtime_state(self):
+        return getattr(self.server, "runtime_state", None)
+
+    def _send_static(self, filename: str, content_type: str) -> None:
+        # Only known, packaged assets are served; request paths never become
+        # filesystem paths.
+        allowed = {"index.html", "overlay-script.js", "dashboard.html"}
+        if filename not in allowed:
+            self._send_json(404, {"error": "Not found"})
+            return
+        asset = Path(__file__).resolve().parent / "obs" / "browser_source" / filename
+        try:
+            body = asset.read_bytes()
+        except OSError:
+            self._send_json(500, {"error": f"OBS Browser Source asset is missing: {filename}"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204)
         self.send_header("Allow", "GET, POST, OPTIONS")
@@ -1670,6 +1883,57 @@ class RingAPIHandler(BaseHTTPRequestHandler):
             return
         if path == "/health":
             self._send_json(200, {"status": "ok"})
+            return
+        if path in {"/obs", "/obs/"}:
+            self._send_static("index.html", "text/html; charset=utf-8")
+            return
+        if path == "/obs/overlay-script.js":
+            self._send_static("overlay-script.js", "application/javascript; charset=utf-8")
+            return
+        if path in {"/dashboard", "/dashboard/"}:
+            self._send_static("dashboard.html", "text/html; charset=utf-8")
+            return
+        if path == "/addons":
+            manager = getattr(self.server, "addon_manager", None)
+            if manager is None:
+                self._send_json(503, {"error": "Add-on manager is unavailable."})
+                return
+            runtime = self._runtime_state()
+            integrations = {}
+            if runtime is not None:
+                with runtime.lock:
+                    integrations = dict(runtime.integrations)
+            self._send_json(200, manager.list_addons(integrations))
+            return
+        if path == "/v1/source/state":
+            runtime = self._runtime_state()
+            if runtime is None:
+                self._send_json(503, {"error": "Shared renderer state is unavailable."})
+                return
+            with runtime.lock:
+                runtime.metrics["browser_source_last_seen"] = time.time()
+                if runtime.metrics.get("browser_source") == "waiting":
+                    runtime.metrics["browser_source"] = "connected"
+            self._send_json(200, runtime.snapshot())
+            return
+        if path == "/v1/state":
+            runtime = self._runtime_state()
+            self._send_json(200, runtime.snapshot() if runtime is not None else {"status": "unavailable"})
+            return
+        if path == "/v1/health":
+            runtime = self._runtime_state()
+            self._send_json(200, {
+                "status": "ok", "version": "1.3.0",
+                "uptime_seconds": round(time.time() - runtime.started, 1) if runtime is not None else 0,
+            })
+            return
+        if path == "/v1/diagnostics":
+            runtime = self._runtime_state()
+            self._send_json(200, runtime.diagnostics() if runtime is not None else {"status": "unavailable"})
+            return
+        if path == "/v1/profiles":
+            runtime = self._runtime_state()
+            self._send_json(200, runtime.profiles.all() if runtime is not None else {"profiles": {}})
             return
         if path == "/renderer":
             self._send_json(200, dict(renderer_runtime))
@@ -1744,6 +2008,122 @@ class RingAPIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+
+        addon_manager = getattr(self.server, "addon_manager", None)
+        if path == "/v1/addons/register":
+            if addon_manager is None:
+                self._send_json(503, {"error": "Add-on manager is unavailable."})
+                return
+            try:
+                payload = self._read_json()
+                if not isinstance(payload, dict):
+                    raise ValueError("Registration body must be an object.")
+                addon_id = str(payload.get("addon_id", ""))
+                manifest = payload.get("manifest")
+                token = self.headers.get("X-Rubber-Ring-Addon-Token", "")
+                result = addon_manager.register_runtime(addon_id, token, manifest)
+                runtime = self._runtime_state()
+                if runtime is not None:
+                    with runtime.lock:
+                        runtime.integrations[addon_id] = {"status": "registered", "updated_at": time.time()}
+                self._send_json(200, result)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, PermissionError, OSError) as error:
+                self._send_json(400, {"error": str(error)})
+            return
+
+        addon_match = re.fullmatch(r"/addons/([a-z0-9-]+)/(start|stop|config)", path)
+        action_match = re.fullmatch(r"/addons/([a-z0-9-]+)/actions/([a-z0-9-]+)", path)
+        if addon_match or action_match:
+            if addon_manager is None:
+                self._send_json(503, {"error": "Add-on manager is unavailable."})
+                return
+            try:
+                payload = self._read_json() if int(self.headers.get("Content-Length", "0") or 0) else {}
+                if addon_match:
+                    addon_id, operation = addon_match.groups()
+                    if operation == "start":
+                        result = addon_manager.start(addon_id)
+                        self._send_json(202, {"started": True, **result})
+                    elif operation == "stop":
+                        result = addon_manager.stop(addon_id)
+                        runtime = self._runtime_state()
+                        if runtime is not None:
+                            with runtime.lock:
+                                if addon_id in runtime.integrations:
+                                    runtime.integrations[addon_id] = {
+                                        "status": "stopped", "updated_at": time.time(),
+                                    }
+                        self._send_json(200, {"stopped": True, **result})
+                    else:
+                        config = addon_manager.save_config(addon_id, payload)
+                        self._send_json(200, {"saved": True, "config": config})
+                else:
+                    addon_id, action_id = action_match.groups()
+                    result = addon_manager.run_action(addon_id, action_id)
+                    self._send_json(200, result)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RuntimeError, OSError, TimeoutError, subprocess.TimeoutExpired) as error:
+                self._send_json(400, {"error": str(error)})
+            return
+
+        if path in {"/v1/events", "/v1/position", "/v1/profiles", "/v1/diagnostics", "/v1/integrations"}:
+            runtime = self._runtime_state()
+            if runtime is None:
+                self._send_json(503, {"error": "Shared renderer state is unavailable."})
+                return
+            try:
+                payload = self._read_json()
+                if not isinstance(payload, dict):
+                    raise ValueError("The request body must be a JSON object.")
+                with runtime.lock:
+                    runtime.metrics["requests"] += 1
+                if path == "/v1/events":
+                    self._send_json(202, runtime.events.submit(payload))
+                elif path == "/v1/position":
+                    runtime.set_position(payload)
+                    self._send_json(202, {"status": "accepted"})
+                elif path == "/v1/profiles":
+                    self._send_json(200, runtime.profiles.update(payload))
+                elif path == "/v1/diagnostics":
+                    with runtime.lock:
+                        if "fps" in payload:
+                            runtime.metrics["browser_fps"] = max(0, min(float(payload["fps"]), 1000))
+                        if "browser_source" in payload:
+                            runtime.metrics["browser_source"] = str(payload["browser_source"])[:40]
+                            runtime.metrics["browser_source_last_seen"] = time.time()
+                        if "renderer_mode" in payload:
+                            runtime.metrics["renderer_mode"] = str(payload["renderer_mode"])[:40]
+                        if "gpu_device" in payload:
+                            runtime.metrics["gpu_device"] = str(payload["gpu_device"])[:160]
+                        if "last_error" in payload:
+                            runtime.metrics["last_error"] = str(payload["last_error"])[:500]
+                            runtime.metrics["last_error_at"] = time.time()
+                    self._send_json(202, {"status": "accepted"})
+                else:
+                    integration_id = str(payload.get("integration_id", "")).strip()
+                    if not integration_id:
+                        raise ValueError("integration_id is required")
+                    with runtime.lock:
+                        runtime.integrations[integration_id] = {
+                            "status": str(payload.get("status", "connected"))[:40],
+                            "updated_at": time.time(),
+                        }
+                    self._send_json(202, {"status": "accepted"})
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, KeyError, TypeError) as error:
+                self._send_json(400, {"error": str(error)})
+            except Exception as error:
+                self._send_json(500, {"error": f"Internal API error: {error}"})
+            return
+
+        if path == "/alerts/claim-due":
+            try:
+                self._read_json() if int(self.headers.get("Content-Length", "0") or 0) else {}
+                due = alert_store.claim_due(datetime.now())
+                for alert in due:
+                    update_queue.put({"action": "alert", "alert": alert})
+                self._send_json(200, {"fired": len(due)})
+            except (OSError, ValueError) as error:
+                self._send_json(500, {"error": f"Could not check reminders: {error}"})
+            return
 
         if path == "/scale":
             try:
@@ -1904,6 +2284,21 @@ class RingAPIHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(404, {"error": "Endpoint not found"})
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path != "/v1/events":
+            self._send_json(404, {"error": "Endpoint not found"})
+            return
+        source_id = parse_qs(parsed.query).get("source_id", [""])[0]
+        if not source_id:
+            self._send_json(400, {"error": "source_id is required; global clear is disabled."})
+            return
+        runtime = self._runtime_state()
+        if runtime is None:
+            self._send_json(503, {"error": "Shared renderer state is unavailable."})
+            return
+        self._send_json(200, runtime.events.clear_source(source_id))
 
 
 # ---------------------------------------------------------------------------
@@ -2264,6 +2659,39 @@ class RubberRingFollower:
         self.get_cursor_pos = self.user32.GetCursorPos
         self.get_cursor_pos.argtypes = [ctypes.POINTER(wintypes.POINT)]
         self.get_cursor_pos.restype = wintypes.BOOL
+        self.get_async_key_state = self.user32.GetAsyncKeyState
+        self.get_async_key_state.argtypes = [ctypes.c_int]
+        self.get_async_key_state.restype = ctypes.c_short
+
+        self.runtime_state = None
+        self.addon_manager = None
+        self.addon_auto_start_thread: threading.Thread | None = None
+        try:
+            if RuntimeState is None or ProfileStore is None or AddonManager is None:
+                raise RuntimeError(f"Add-on components could not be imported: {ADDON_IMPORT_ERROR!r}")
+            profile_path = APP_DATA_DIR / "obs_profiles.json"
+            had_profile_file = profile_path.exists()
+            profiles = ProfileStore(profile_path)
+            if not had_profile_file:
+                profiles.update({
+                    "profile_id": "primary",
+                    "settings": {
+                        "name": "Virtual desktop",
+                        "monitor": {
+                            "x": self.screen_left, "y": self.screen_top,
+                            "width": self.screen_width, "height": self.screen_height,
+                        },
+                        "output": {"width": self.screen_width, "height": self.screen_height},
+                    },
+                })
+            self.runtime_state = RuntimeState(profiles)
+            self.addon_manager = AddonManager(
+                Path(sys.argv[0]).resolve().parent,
+                APP_DATA_DIR / "addons",
+                f"http://{API_HOST}:{API_PORT}",
+            )
+        except Exception as error:
+            self._write_renderer_log(f"Add-on manager unavailable: {type(error).__name__}: {error}")
 
         self.current_text = DEFAULT_TEXT
         self.current_color = DEFAULT_COLOR
@@ -2294,7 +2722,6 @@ class RubberRingFollower:
         self.http_server: RingHTTPServer | None = None
         self.server_thread: threading.Thread | None = None
         self.browser_open_timer: threading.Timer | None = None
-        self.scheduler = AlertScheduler(alert_store)
         self.sound_player = SoundPlayer()
         self.sound_player.start()
         self.is_closing = False
@@ -2307,7 +2734,6 @@ class RubberRingFollower:
         self._rebuild_horizontal_text()
         self._rebuild_pixel_map()
         self._start_api_server()
-        self.scheduler.start()
 
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.animate()
@@ -2657,16 +3083,44 @@ class RubberRingFollower:
             # A failed forced repaint must never interrupt the animation loop.
             pass
 
+    def _obs_mouse_buttons(self) -> list[str]:
+        buttons = []
+        for name, virtual_key in (("left", VK_LBUTTON), ("right", VK_RBUTTON), ("middle", VK_MBUTTON)):
+            try:
+                if int(self.get_async_key_state(virtual_key)) & 0x8000:
+                    buttons.append(name)
+            except (AttributeError, OSError, TypeError, ValueError):
+                break
+        return buttons
+
+    def _publish_obs_cursor(self, x: float, y: float) -> None:
+        runtime = self.runtime_state
+        if runtime is None or not runtime.browser_source_active():
+            return
+        # _get_cursor_position returns coordinates relative to the virtual
+        # desktop origin. Profiles use Windows' absolute physical coordinates.
+        runtime.set_position({
+            "x": x + self.screen_left,
+            "y": y + self.screen_top,
+            "display": "virtual-desktop",
+            "buttons": self._obs_mouse_buttons(),
+        })
+
     def _start_api_server(self) -> None:
         try:
             self.http_server = RingHTTPServer((API_HOST, API_PORT), RingAPIHandler)
         except OSError as error:
+            if self.runtime_state is not None:
+                self.runtime_state.close()
             self.root.destroy()
             raise OSError(
                 f"Could not start the local control server on port {API_PORT}. "
                 "Close the other application using this port and try again. "
                 f"Details: {error}"
             ) from error
+
+        self.http_server.runtime_state = self.runtime_state  # type: ignore[attr-defined]
+        self.http_server.addon_manager = self.addon_manager  # type: ignore[attr-defined]
 
         self.server_thread = threading.Thread(
             target=self.http_server.serve_forever,
@@ -2675,12 +3129,30 @@ class RubberRingFollower:
         )
         self.server_thread.start()
 
-        # Open the control panel only after the HTTP server has been bound and
-        # its serving thread has started. A short delay avoids a browser race
-        # during application startup, including in Nuitka one-file builds.
+        # Auto-start add-ons only after the single base API is accepting requests.
+        if self.addon_manager is not None:
+            self.addon_auto_start_thread = threading.Thread(
+                target=self._start_auto_addons,
+                name="RubberRingAutoAddons",
+                daemon=True,
+            )
+            self.addon_auto_start_thread.start()
+
         self.browser_open_timer = threading.Timer(0.8, self._open_control_panel)
         self.browser_open_timer.daemon = True
         self.browser_open_timer.start()
+
+    def _start_auto_addons(self) -> None:
+        manager = self.addon_manager
+        if manager is None or self.is_closing:
+            return
+        for result in manager.start_auto_enabled():
+            if result.get("skipped"):
+                continue
+            if not result.get("running"):
+                self._write_renderer_log(
+                    f"Auto-start add-on {result.get('id')} failed: {result.get('last_error', 'unknown error')}"
+                )
 
     def _open_control_panel(self) -> None:
         """Open the local control panel in the user's default browser."""
@@ -3536,12 +4008,23 @@ class RubberRingFollower:
             self.renderer_name == "opengl"
             and getattr(self.canvas, "has_active_particles", False)
         )
+        obs_source_active = bool(
+            self.runtime_state is not None and self.runtime_state.browser_source_active()
+        )
         if not (ring_active or horizontal_active or pixel_map_active or visualizer_active or chat_active or particle_active):
-            self._render_overlay_frame()
-            self.root.after(100, self.animate)
+            if obs_source_active:
+                mouse_x, mouse_y = self._get_cursor_position()
+                self._publish_obs_cursor(mouse_x, mouse_y)
+                self._render_overlay_frame()
+                self.root.after(16, self.animate)
+            else:
+                self._render_overlay_frame()
+                self.root.after(100, self.animate)
             return
 
         mouse_x, mouse_y = self._get_cursor_position()
+        if obs_source_active:
+            self._publish_obs_cursor(mouse_x, mouse_y)
         self.animation_phase += 0.075
         total_energy = 0.0
 
@@ -3589,7 +4072,7 @@ class RubberRingFollower:
         self.root.after(delay_ms, self.animate)
 
     def close(self) -> None:
-        """Stop the reminder scheduler, HTTP server, and overlay cleanly."""
+        """Stop add-ons, the shared API server and the desktop overlay cleanly."""
         if self.is_closing:
             return
         self.is_closing = True
@@ -3598,7 +4081,13 @@ class RubberRingFollower:
         if self.browser_open_timer is not None:
             self.browser_open_timer.cancel()
             self.browser_open_timer = None
-        self.scheduler.stop()
+        if self.addon_manager is not None:
+            try:
+                self.addon_manager.close()
+            except Exception as error:
+                self._write_renderer_log(f"Add-on shutdown warning: {error}")
+        if self.runtime_state is not None:
+            self.runtime_state.close()
         self.sound_player.stop()
         with _chat_lock:
             _chat_messages.clear()

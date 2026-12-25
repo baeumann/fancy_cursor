@@ -22,8 +22,8 @@
  <section class="panel"><h2>Event manager</h2><div class="muted">Layer ownership, notification queue and connected add-ons.</div><div class="list" id="eventInfo">Waiting for API…</div></section>
 </main><aside>
  <section class="panel"><h2>Renderer & service</h2><div class="list" id="diag">Waiting for API…</div></section>
- <section class="panel"><h2>OBS Browser Source</h2><p class="muted">Add a Browser Source in OBS and use this URL. Set the width and height to match the output dimensions in the active profile. The page renders on a transparent canvas; do not add a chroma-key filter.</p><input readonly value="http://127.0.0.1:8766/obs/" id="sourceUrl"><button class="secondary" id="copyUrl">Copy source URL</button></section>
- <section class="panel"><h2>Native OBS source</h2><p class="muted">The optional native module listens on loopback UDP port 8767. The local service forwards cursor coordinates to it. Configure its monitor origin and dimensions to match the selected display.</p></section>
+ <section class="panel"><h2>OBS Browser Source</h2><p class="muted">Add a Browser Source in OBS and use this URL. Set the width and height to match the output dimensions in the active profile. The page renders on a transparent canvas; do not add a chroma-key filter.</p><input readonly value="http://127.0.0.1:8765/obs/" id="sourceUrl"><button class="secondary" id="copyUrl">Copy source URL</button></section>
+ <section class="panel"><h2>Single-server integration</h2><p class="muted">The OBS Browser Source is served directly by the main Rubber Ring application at the URL above. The OBS Companion is a normal add-on process and does not create another HTTP server or configuration page.</p></section>
 </aside></div>
 <script>
 const $=id=>document.getElementById(id);let db=null;
