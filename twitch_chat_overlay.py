@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from rubber_ring.addon_sdk import register_addon
+from rubber_ring.addon_sdk import connect_addon, default_config_path
 
 try:
     from twitchAPI.eventsub.websocket import EventSubWebsocket
@@ -41,6 +41,7 @@ APP_NAME = "RubberRingTwitchChat"
 RING_BASE_URL = os.getenv("RUBBER_RING_BASE_URL", "http://127.0.0.1:8765").rstrip("/")
 REQUEST_TIMEOUT = 4
 DEFAULT_MESSAGE_DURATION = 15.0
+ADDON_ID = "twitch-chat"
 ADDON_MANIFEST = {
     "name": "Twitch Chat Overlay",
     "description": "Shows recent Twitch chat messages as bubbles beside the cursor.",
@@ -209,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Optional Twitch chat bubbles beside the Rubber Ring cursor."
     )
     parser.add_argument("--api-url", default=RING_BASE_URL, help="Rubber Ring local API URL.")
-    parser.add_argument("--config", default=os.getenv("RUBBER_RING_ADDON_CONFIG", ""), help="Base-app add-on settings file.")
+    parser.add_argument("--config", default="", help="Settings file (default: the one the Rubber Ring panel uses).")
     parser.add_argument("--log-file", default="", help="Base-app add-on log path.")
     parser.add_argument("--channel", default="", help="Override the channel stored in Twitch settings.")
     parser.add_argument(
@@ -226,15 +227,15 @@ async def main(argv: list[str] | None = None) -> int:
     global RING_BASE_URL
     args = build_parser().parse_args(argv)
     RING_BASE_URL = args.api_url.rstrip("/")
-    if args.config:
+    config_file = args.config or str(default_config_path(ADDON_ID, None, RING_BASE_URL) or "")
+    if config_file:
         try:
-            stored = json.loads(Path(args.config).read_text(encoding="utf-8"))
+            stored = json.loads(Path(config_file).read_text(encoding="utf-8"))
             if isinstance(stored, dict):
                 args.channel = str(stored.get("channel", args.channel) or args.channel)
                 args.duration = float(stored.get("duration", args.duration))
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             pass
-    register_addon(ADDON_MANIFEST, api_url=RING_BASE_URL)
 
     if not 2 <= args.duration <= 120:
         LOGGER.error("--duration must be between 2 and 120 seconds.")
@@ -257,6 +258,7 @@ async def main(argv: list[str] | None = None) -> int:
         })
         return 0 if ok else 1
 
+    connect_addon(ADDON_MANIFEST, api_url=RING_BASE_URL, addon_id=ADDON_ID, restart_on_config=True)
     return await run_chat(args.channel, args.duration)
 
 

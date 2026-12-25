@@ -25,7 +25,7 @@ import sys
 import urllib.error
 import urllib.request
 
-from rubber_ring.addon_sdk import register_addon
+from rubber_ring.addon_sdk import connect_addon, default_config_path
 
 try:
     from twitchAPI.eventsub.websocket import EventSubWebsocket
@@ -342,6 +342,7 @@ ENABLE_SOUNDS = os.getenv("RUBBER_RING_ENABLE_SOUNDS", "true").strip().lower() i
     "1", "true", "yes", "on"
 }
 
+ADDON_ID = "twitch-alerts"
 ADDON_MANIFEST = {
     "name": "Twitch Alerts",
     "description": "Twitch EventSub notifications for follows, subscriptions, cheers, raids and channel point redemptions.",
@@ -354,8 +355,11 @@ ADDON_MANIFEST = {
 }
 
 
+_ADDON_CONFIG_FILE = ""   # set from the command line / the panel's settings folder in main()
+
+
 def load_addon_settings(path: str | None = None) -> dict[str, object]:
-    raw_path = path or os.getenv("RUBBER_RING_ADDON_CONFIG", "")
+    raw_path = path or os.getenv("RUBBER_RING_ADDON_CONFIG", "") or _ADDON_CONFIG_FILE
     if not raw_path:
         return {}
     config_path = Path(raw_path)
@@ -577,7 +581,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--test-alert", action="store_true", help="Send a sample alert to Rubber Ring and exit.")
     parser.add_argument("--check-api", action="store_true", help="Check the local Rubber Ring API and exit.")
     parser.add_argument("--api-url", default=RING_BASE_URL, help="Rubber Ring API base URL.")
-    parser.add_argument("--config", default=os.getenv("RUBBER_RING_ADDON_CONFIG", ""), help="Base-app add-on settings file.")
+    parser.add_argument("--config", default="", help="Settings file (default: the one the Rubber Ring panel uses).")
     parser.add_argument("--log-file", default="", help="Base-app add-on log path.")
     return parser
 
@@ -586,7 +590,9 @@ async def main(argv: list[str] | None = None) -> int:
     global ALERT_DURATION, RING_BASE_URL, ENABLE_SOUNDS
     args = build_parser().parse_args(argv)
     RING_BASE_URL = args.api_url.rstrip("/")
-    addon_settings = load_addon_settings(args.config)
+    global _ADDON_CONFIG_FILE
+    _ADDON_CONFIG_FILE = args.config or str(default_config_path(ADDON_ID, None, RING_BASE_URL) or "")
+    addon_settings = load_addon_settings(_ADDON_CONFIG_FILE)
     try:
         ALERT_DURATION = max(0.5, min(float(addon_settings.get("alert_duration", ALERT_DURATION)), 60.0))
     except (TypeError, ValueError):
@@ -595,8 +601,6 @@ async def main(argv: list[str] | None = None) -> int:
         ENABLE_SOUNDS = bool(addon_settings["enable_sounds"])
     if addon_settings.get("channel"):
         os.environ["TWITCH_CHANNEL"] = str(addon_settings["channel"])
-    register_addon(ADDON_MANIFEST, api_url=RING_BASE_URL)
-
     if args.check_api:
         if check_ring_health():
             LOGGER.info("Rubber Ring API is responding at %s", RING_BASE_URL)
@@ -615,6 +619,9 @@ async def main(argv: list[str] | None = None) -> int:
         LOGGER.error("The test alert could not be sent.")
         return 1
 
+    # From here on this is the long-running connector: show its controls in the Rubber Ring panel
+    # (they stay while it runs) and close together with Rubber Ring.
+    connect_addon(ADDON_MANIFEST, api_url=RING_BASE_URL, addon_id=ADDON_ID, restart_on_config=True)
     try:
         config = get_twitch_config()
     except RuntimeError as error:

@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from rubber_ring.addon_sdk import register_addon
+from rubber_ring.addon_sdk import connect_addon, default_config_path
 
 APP_VERSION = "1.0.0"
 DEFAULT_API = "http://127.0.0.1:8765"
@@ -31,6 +31,7 @@ BLOCK_SIZE = 2_048
 MIN_FREQUENCY = 55.0
 MAX_FREQUENCY = 14_000.0
 
+ADDON_ID = "audio-visualizer"
 ADDON_MANIFEST = {
     "name": "Audio Visualizer",
     "description": "Captures system or microphone audio and draws a spectrum beside the cursor.",
@@ -360,7 +361,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--diagnose", action="store_true", help="Check audio imports, devices and the Rubber Ring API, then exit.")
     parser.add_argument("--no-pause-on-error", action="store_true", help="Do not wait for a key after an error.")
     parser.add_argument("--api-url", default=DEFAULT_API, help=f"Rubber Ring API URL (default: {DEFAULT_API}).")
-    parser.add_argument("--config", default=os.getenv("RUBBER_RING_ADDON_CONFIG", ""), help="Base-app add-on settings file.")
+    parser.add_argument("--config", default="", help="Settings file (default: the one the Rubber Ring panel uses).")
     parser.add_argument("--log-file", default="", help="Base-app add-on log path (stdout/stderr are captured by the manager).")
     parser.add_argument("--columns", type=int, default=24, help="Spectrum columns (12–32, default: 24).")
     parser.add_argument("--rows", type=int, default=12, help="Bar height in cells (4–16, default: 12).")
@@ -456,16 +457,16 @@ def run_capture(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.config:
+    config_file = args.config or str(default_config_path(ADDON_ID, None, args.api_url) or "")
+    if config_file:
         try:
-            stored = json.loads(Path(args.config).read_text(encoding="utf-8"))
+            stored = json.loads(Path(config_file).read_text(encoding="utf-8"))
             if isinstance(stored, dict):
                 for key in ("source", "device", "columns", "rows", "sensitivity", "fps", "color", "accent_color", "peak_color", "offset_x", "offset_y"):
                     if key in stored:
                         setattr(args, key, stored[key])
         except (OSError, json.JSONDecodeError):
             pass
-    register_addon(ADDON_MANIFEST, api_url=args.api_url)
     if not 12 <= args.columns <= 32:
         parser.error("--columns must be between 12 and 32.")
     if not 4 <= args.rows <= 16:
@@ -484,6 +485,7 @@ def main(argv: list[str] | None = None) -> int:
             return list_devices()
         if args.diagnose:
             return run_diagnostics(args.api_url)
+        connect_addon(ADDON_MANIFEST, api_url=args.api_url, addon_id=ADDON_ID, restart_on_config=True)
         if args.demo:
             check_api(args.api_url)
             return run_demo(args)

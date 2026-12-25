@@ -1,6 +1,11 @@
 # Drop-in add-ons
 
-Rubber Ring does not contain a catalogue of known add-ons. It discovers files in the `addons/` directory next to the main executable.
+Rubber Ring is the platform; it does not contain any add-on. An add-on reaches it in one of two ways:
+
+1. **Folder:** put it in `addons/<id>/` next to the main executable. Rubber Ring lists it and can start and stop it.
+2. **HTTP:** start the program yourself (any language) and let it call `POST /v1/addons/connect`. No folder is needed.
+
+Either way its controls appear in the web panel while it is connected and vanish when it leaves, and it closes when Rubber Ring is closed.
 
 ## Folder layout
 
@@ -21,7 +26,7 @@ addons/
 
 A `.exe` (Windows) or executable `.bin` (macOS/Linux) is shown as a discovered add-on file with a generic Start button. `.dll`, `.so`, and `.dylib` files in the same folder are shown as part of that add-on package and are available as normal native dependencies when the executable starts. A native-only library needs a small executable host or a defined native plug-in ABI; Rubber Ring will not blindly load arbitrary DLLs into the base process. There is no built-in list of OBS, Twitch, Scheduler or other plug-ins.
 
-## Runtime registration
+## Folder add-ons: runtime registration
 
 The base app discovers and starts a selected executable and injects these environment variables:
 
@@ -30,11 +35,12 @@ The base app discovers and starts a selected executable and injects these enviro
 - `RUBBER_RING_ADDON_CONFIG`
 - `RUBBER_RING_ADDON_REGISTRATION_TOKEN`
 - `RUBBER_RING_ADDON_REGISTER_URL`
+- `RUBBER_RING_PARENT_PID`
 
 The add-on declares its own controls in its source code and registers them after connecting:
 
 ```python
-from rubber_ring.addon_sdk import register_addon
+from rubber_ring.addon_sdk import connect_addon
 
 ADDON_MANIFEST = {
     "name": "Example Add-on",
@@ -50,8 +56,10 @@ ADDON_MANIFEST = {
     ],
 }
 
-# The base app injects the add-on ID and one-process registration token.
-register_addon(ADDON_MANIFEST)
+# Works in both modes: started by Rubber Ring (it injects the id and a one-process token)
+# or started by hand (then the add-on connects over HTTP under the id you give).
+connection = connect_addon(ADDON_MANIFEST, addon_id="example-addon", on_action=handle_action)
+print(connection.config)          # the saved settings, secrets included (only the add-on sees those)
 ```
 
 The base app knows only the generic schema types; it does not know which integration is registering or what its fields mean. The contributed controls appear immediately after this registration succeeds. The base app knows only the generic control schema; the add-on defines its own name, descriptions, fields and actions. The SDK sends an authenticated heartbeat every four seconds. If the process exits, its file is removed, or heartbeats stop for 12 seconds, its contributed controls disappear. The file row remains while the executable is present so the user can start it again. Settings stay on disk; password-like values are redacted from responses.
@@ -66,8 +74,33 @@ The base app knows only the generic schema types; it does not know which integra
 | `checkbox` | Checkbox | `default` |
 | `select` | Dropdown | `options: [{"value":"...", "label":"..."}]` |
 | `json` | JSON editor | Object values, up to 16 KiB |
+| `list` | Editable table (add / remove rows) | `columns` (up to 12: `key`, `label`, `type` = `text` / `number` / `checkbox` / `select` / `time` / `date`, `options`, `default`, `max_length`), `max_rows` (up to 200). The value is a list of row objects, up to 64 KiB. |
 
 Action buttons are likewise supplied by the add-on in its registration schema. They are executed as argument lists, not shell fragments.
+
+## Connecting over HTTP (any language)
+
+All calls go to the Rubber Ring API (default `http://127.0.0.1:8765`) with JSON bodies. After connecting, send the returned token in the header `X-Rubber-Ring-Addon-Token`.
+
+1. `POST /v1/addons/connect` with `{"addon_id": "my-addon", "manifest": {...same schema as above...}}`. The reply contains `token`, `config` (the saved settings, secrets included), `config_path`, `poll_wait_seconds` and `timeout_seconds`. The id must be 1-64 characters (`a-z`, `0-9`, `-`). While an id is connected nobody else can take it (`409`); a restarted program may reconnect as soon as the old connection timed out.
+2. Repeat `GET /v1/addons/<id>/poll?wait=10` (long poll). It returns `{"messages": [...]}` and doubles as the keep-alive: **if you stop polling for 20 seconds the add-on disappears from the panel.** Message types:
+   - `{"type": "config", "config": {...}}` the user saved new settings.
+   - `{"type": "action", "request_id": "...", "action": "id", "args": [...]}` a button was pressed. Answer with `POST /v1/addons/<id>/results` and `{"request_id": "...", "ok": true, "output": "text shown in the panel"}` within 30 seconds. The `args` are handed to you; Rubber Ring never runs them.
+   - `{"type": "disconnect"}` the user pressed Disconnect. Do not reconnect.
+   - `{"type": "shutdown"}` Rubber Ring is quitting. Exit.
+3. `GET /v1/addons/<id>/config` re-reads the settings; `POST /v1/addons/<id>/disconnect` leaves the panel.
+
+Status codes: `400` invalid id or schema, `403` wrong token, `409` id already connected, `410` your session is gone (Rubber Ring restarted or you timed out: connect again), `504` the action was not answered in time.
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/v1/addons/connect -H "Content-Type: application/json" \
+     -d '{"addon_id":"hello","manifest":{"name":"Hello","settings":[{"key":"greeting","label":"Greeting","type":"text","default":"hi"}],"actions":[]}}'
+curl -s -H "X-Rubber-Ring-Addon-Token: <token>" "http://127.0.0.1:8765/v1/addons/hello/poll?wait=10"
+```
+
+**Closing together with Rubber Ring.** When Rubber Ring quits it sends `shutdown` to every connected program and stops the folder add-ons it launched. A program that was connected and then cannot reach Rubber Ring for 20 seconds (it crashed) should exit as well; `connect_addon` does both by default (`on_shutdown=` lets the program stop cleanly, `exit_with_base=False` is for a service that must outlive Rubber Ring). If Rubber Ring is not running yet when the program starts, the program just waits and connects later.
+
+The API listens on `127.0.0.1` only and trusts programs on the same PC, like `/v1/events`. Do not expose it to a network.
 
 ## Shared API
 
@@ -78,12 +111,13 @@ Add-ons use the main application's single loopback API. They must not start anot
 - `GET /v1/diagnostics`
 - `POST /v1/events`
 - `POST /chat`
+- `POST /v1/toast` (a notification card with an optional sound; use it for reminders, alarms and similar)
 
 Use a stable `source_id` when publishing notifications so an add-on can clear only its own events.
 
 ## Add-on developer requirements
 
-- Use `register_addon()` after the base API is available.
+- Call `connect_addon()` once when the add-on starts (it waits for Rubber Ring by itself) and close when Rubber Ring closes.
 - Keep the main add-on process alive while it provides integration functionality.
 - Do not create another overlay server or browser settings page.
 - Read configuration from the `--config` path / `RUBBER_RING_ADDON_CONFIG` environment variable.

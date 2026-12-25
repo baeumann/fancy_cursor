@@ -24,7 +24,7 @@ except Exception as obs_import_error:  # Keep a loggable error path in frozen bu
     obs = None  # type: ignore[assignment]
     OBS_IMPORT_ERROR = obs_import_error
 
-from rubber_ring.addon_sdk import register_addon
+from rubber_ring.addon_sdk import connect_addon, default_config_path
 
 LOG = logging.getLogger("rubber-ring-obs")
 
@@ -46,6 +46,7 @@ def require_obsws_python():
     return obs
 
 
+ADDON_ID = "obs-companion"
 ADDON_MANIFEST = {
     "name": "OBS Studio Companion",
     "description": "Connects to OBS WebSocket and forwards stream, recording, scene, microphone and replay events to the main Rubber Ring overlay.",
@@ -428,7 +429,7 @@ def run_forever(cfg: dict, stop_event: threading.Event | None = None) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Rubber Ring OBS Companion")
     parser.add_argument("--api-url", default=os.getenv("RUBBER_RING_BASE_URL", "http://127.0.0.1:8765"))
-    parser.add_argument("--config", default=str(Path.home() / ".rubber_ring" / "obs_companion.json"))
+    parser.add_argument("--config", default="", help="Settings file (default: the one the Rubber Ring panel uses).")
     parser.add_argument("--log-file", default=str(Path.home() / ".rubber_ring" / "obs_companion.log"))
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--add-source", action="store_true",
@@ -448,7 +449,8 @@ def main() -> None:
     # in the companion log or in the Add-ons panel's last-error message.
     configure_obs_client_logging()
 
-    config_path = Path(args.config)
+    config_path = Path(args.config) if args.config else default_config_path(
+        ADDON_ID, Path.home() / ".rubber_ring" / "obs_companion.json", args.api_url)
     config_path.parent.mkdir(parents=True, exist_ok=True)
     cfg = load_config(config_path)
     cfg["api_url"] = args.api_url.rstrip("/")
@@ -461,7 +463,6 @@ def main() -> None:
     except RuntimeError as exc:
         LOG.error("%s", exc)
         raise SystemExit(2) from exc
-    register_addon(ADDON_MANIFEST, api_url=cfg["api_url"])
     if args.add_source:
         try:
             message = add_browser_source(cfg)
@@ -470,6 +471,8 @@ def main() -> None:
         except Exception as exc:
             LOG.error("Could not add the OBS Browser Source: %s", exc)
             raise SystemExit(2) from exc
+    # The controls appear in the Rubber Ring panel while this program runs, and it closes with Rubber Ring.
+    connect_addon(ADDON_MANIFEST, api_url=cfg["api_url"], addon_id=ADDON_ID, restart_on_config=True)
     LOG.info("Rubber Ring OBS Companion is running. It will reconnect when OBS becomes available.")
     try:
         run_forever(cfg)

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rubber-ring-upgrade"
 version = "1.0.0"
-description = "Manifest-driven add-ons, reminder scheduler and transparent OBS integration for Rubber Ring Follower"
+description = "Add-on platform (folder or HTTP add-ons), reminder scheduler add-on and transparent OBS integration for Rubber Ring Follower"
 requires-python = ">=3.10"
 dependencies = []
 

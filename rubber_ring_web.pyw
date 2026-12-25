@@ -1,7 +1,9 @@
-"""Rubber Ring Follower with a local browser control panel and reminders.
+"""Rubber Ring Follower: the cursor overlay and a local platform for add-ons.
 
 Run on Windows. The local control panel opens automatically in the default browser.
-Reminders are saved locally in the current user's application-data folder.
+Rubber Ring is only the platform (overlay, notification cards, sounds, local API).
+Everything else - reminders, OBS, Twitch, audio - is an add-on that lives in the
+addons folder or connects over HTTP.
 """
 
 from __future__ import annotations
@@ -52,9 +54,13 @@ except ImportError:  # pragma: no cover - only available on Windows
 # add-on host and make the entire Add-ons panel report "Unavailable".
 try:
     from rubber_ring.addons import AddonHost
+    from rubber_ring import addon_api
+    from rubber_ring.toast import normalize_toast
     ADDON_HOST_IMPORT_ERROR: Exception | None = None
 except Exception as addon_host_import_error:  # pragma: no cover - damaged optional package
     AddonHost = None  # type: ignore[assignment,misc]
+    addon_api = None  # type: ignore[assignment]
+    normalize_toast = None  # type: ignore[assignment]
     ADDON_HOST_IMPORT_ERROR = addon_host_import_error
 
 try:
@@ -119,9 +125,8 @@ VK_LBUTTON = 0x01
 VK_RBUTTON = 0x02
 VK_MBUTTON = 0x04
 
-# Persist reminders in the user's writable application-data directory.
+# Panel settings live in the user's writable application-data directory.
 APP_DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "RubberRingFollower"
-ALERTS_FILE = APP_DATA_DIR / "alerts.json"
 UI_SETTINGS_FILE = APP_DATA_DIR / "ui_settings.json"
 MIN_UI_SCALE = 0.75
 MAX_UI_SCALE = 2.0
@@ -235,147 +240,6 @@ CHAT_DEFAULT_DURATION = 15.0
 CHAT_BUBBLE_GAP = 8
 _chat_lock = threading.RLock()
 _chat_messages: list[dict[str, object]] = []
-
-
-# ---------------------------------------------------------------------------
-# Reminder storage and scheduling
-# ---------------------------------------------------------------------------
-
-class AlertStore:
-    """Thread-safe JSON persistence for reminder definitions."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.lock = threading.RLock()
-        self.alerts: list[dict[str, object]] = []
-        self._load()
-
-    def _load(self) -> None:
-        with self.lock:
-            try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(raw, list):
-                    self.alerts = [item for item in raw if isinstance(item, dict)]
-                else:
-                    self.alerts = []
-            except FileNotFoundError:
-                self.alerts = []
-            except (OSError, json.JSONDecodeError):
-                # Preserve a usable app even if the reminder file is damaged.
-                self.alerts = []
-
-    def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(self.alerts, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        temporary.replace(self.path)
-
-    def list_alerts(self) -> list[dict[str, object]]:
-        with self.lock:
-            return [dict(alert) for alert in self.alerts]
-
-    def add(self, title: str, time_text: str, repeat: str, date_text: str | None, sound: str = "soothing") -> dict[str, object]:
-        title = title.strip()
-        if not title:
-            raise ValueError("Please enter a reminder name.")
-        if len(title) > MAX_ALERT_TITLE_LENGTH:
-            raise ValueError(f"Reminder names must be {MAX_ALERT_TITLE_LENGTH} characters or fewer.")
-        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", time_text):
-            raise ValueError("Choose a valid reminder time.")
-        if repeat not in {"daily", "weekdays", "once"}:
-            raise ValueError("Choose daily, weekdays, or one-time repetition.")
-        sound = sound.strip().lower()
-        if sound not in SOUND_PRESETS:
-            raise ValueError("Choose a supported notification sound: " + ", ".join(SOUND_PRESETS) + ".")
-
-        if repeat == "once":
-            if not date_text:
-                raise ValueError("Choose a date for a one-time reminder.")
-            try:
-                reminder_date = date.fromisoformat(date_text)
-            except ValueError as error:
-                raise ValueError("Choose a valid date for the reminder.") from error
-            if reminder_date < date.today():
-                raise ValueError("The reminder date cannot be in the past.")
-        else:
-            date_text = None
-
-        alert: dict[str, object] = {
-            "id": uuid.uuid4().hex,
-            "title": title,
-            "time": time_text,
-            "repeat": repeat,
-            "date": date_text,
-            "sound": sound,
-            "enabled": True,
-            "completed": False,
-            "last_fired": "",
-        }
-        with self.lock:
-            self.alerts.append(alert)
-            self._save()
-        return dict(alert)
-
-    def toggle(self, alert_id: str) -> dict[str, object] | None:
-        with self.lock:
-            for alert in self.alerts:
-                if alert.get("id") == alert_id:
-                    alert["enabled"] = not bool(alert.get("enabled", True))
-                    if alert["enabled"]:
-                        alert["completed"] = False
-                    self._save()
-                    return dict(alert)
-        return None
-
-    def delete(self, alert_id: str) -> bool:
-        with self.lock:
-            original_count = len(self.alerts)
-            self.alerts = [item for item in self.alerts if item.get("id") != alert_id]
-            changed = len(self.alerts) != original_count
-            if changed:
-                self._save()
-            return changed
-
-    def claim_due(self, now: datetime) -> list[dict[str, object]]:
-        """Mark reminders due in this minute and return them exactly once."""
-        due: list[dict[str, object]] = []
-        current_date = now.date().isoformat()
-        current_minute = now.strftime("%H:%M")
-        fire_key = f"{current_date} {current_minute}"
-
-        with self.lock:
-            changed = False
-            for alert in self.alerts:
-                if not alert.get("enabled", True) or alert.get("completed", False):
-                    continue
-                if alert.get("time") != current_minute:
-                    continue
-
-                repeat = alert.get("repeat")
-                is_scheduled_day = (
-                    repeat == "daily"
-                    or (repeat == "weekdays" and now.weekday() < 5)
-                    or (repeat == "once" and alert.get("date") == current_date)
-                )
-                if not is_scheduled_day or alert.get("last_fired") == fire_key:
-                    continue
-
-                alert["last_fired"] = fire_key
-                if repeat == "once":
-                    alert["enabled"] = False
-                    alert["completed"] = True
-                due.append(dict(alert))
-                changed = True
-
-            if changed:
-                self._save()
-        return due
-
-
-alert_store = AlertStore(ALERTS_FILE)
 
 
 # ---------------------------------------------------------------------------
@@ -592,22 +456,12 @@ HTML_UI = r"""<!DOCTYPE html>
     .presets { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; padding-top: 18px; border-top: 1px solid #343b41; }
     .preset { min-height: 34px; padding: 7px 10px; border-color: #414a52; background: #252b30; color: #d7dde1; font-size: .82rem; font-weight: 550; }
     .preset:hover { border-color: #00ffaa; }
-    #ring-status, #alert-status, #horizontal-status, #pixel-status, #sound-status { min-height: 1.4em; margin-top: 15px; color: #00ffaa; font-size: .86rem; }
-    #ring-status.error, #alert-status.error, #horizontal-status.error, #pixel-status.error, #sound-status.error { color: #ff8585; }
+    #ring-status, #horizontal-status, #pixel-status, #sound-status { min-height: 1.4em; margin-top: 15px; color: #00ffaa; font-size: .86rem; }
+    #ring-status.error, #horizontal-status.error, #pixel-status.error, #sound-status.error { color: #ff8585; }
     .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 5px; }
     .count { color: #9da8af; font-size: .78rem; }
     .form-grid { display: grid; grid-template-columns: minmax(0, 1fr) 145px; gap: 0 12px; }
     .form-grid .wide { grid-column: 1 / -1; }
-    .date-wrap[hidden] { display: none; }
-    .quick-reminders { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 13px; }
-    .quick-reminders button { min-height: 34px; padding: 6px 10px; font-size: .8rem; font-weight: 550; }
-    #alert-list { display: grid; gap: 9px; margin: 18px 0 0; padding: 0; list-style: none; }
-    .alert-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px; border: 1px solid #394249; border-radius: 10px; background: #22282d; }
-    .alert-main { min-width: 0; display: grid; gap: 3px; }
-    .alert-title { overflow-wrap: anywhere; color: #f2f5f6; font-weight: 650; }
-    .alert-meta { color: #aab3bb; font-size: .78rem; }
-    .alert-actions { display: flex; flex: 0 0 auto; gap: 6px; }
-    .alert-actions button { min-height: 32px; padding: 6px 9px; font-size: .78rem; }
     .delete { background: #442b2b; color: #ffdede; }
     .delete:hover { background: #603737; }
     .empty { margin-top: 18px; padding: 17px; border: 1px dashed #46515a; border-radius: 10px; color: #aab3bb; text-align: center; font-size: .86rem; }
@@ -639,14 +493,29 @@ HTML_UI = r"""<!DOCTYPE html>
     .addon-message.error { color: #ff8585; }
     .addon-actions { margin-top: 10px; }
     .addon-actions button { min-height: 34px; padding: 7px 10px; font-size: .8rem; }
+    .addon-origin { margin: 4px 0 0; color: #8d99a3; font-size: .76rem; }
+    .list-editor { margin-top: 10px; }
+    .list-editor > .list-title { display: block; color: #c2c9cf; font-size: .83rem; margin-bottom: 6px; }
+    .list-scroll { overflow-x: auto; }
+    .list-table { width: 100%; border-collapse: collapse; min-width: 760px; }
+    .list-table th { text-align: left; color: #8d99a3; font-size: .72rem; font-weight: 600; padding: 0 6px 4px 0; white-space: nowrap; }
+    .list-table td { padding: 3px 6px 3px 0; vertical-align: middle; }
+    .list-table input:not([type=checkbox]), .list-table select { min-height: 32px; padding: 5px 7px; font-size: .8rem; margin: 0; }
+    .list-table input[type=text] { min-width: 170px; }
+    .list-table input[type=time] { min-width: 105px; }
+    .list-table input[type=date] { min-width: 135px; }
+    .list-table input[type=number] { min-width: 80px; }
+    .list-table select { min-width: 130px; width: auto; }
+    .list-table input[type=checkbox] { width: 17px; min-height: 17px; height: 17px; accent-color: #00ffaa; }
+    .list-table .list-remove { min-height: 30px; padding: 3px 9px; font-size: .78rem; }
+    .list-empty { color: #8d99a3; font-size: .8rem; padding: 6px 0; }
+    .list-add { margin-top: 8px; min-height: 32px; padding: 5px 11px; font-size: .8rem; }
     @media (max-width: 460px) { .addon-settings { grid-template-columns: 1fr; } .addon-settings .wide { grid-column: auto; } }
     .help { margin: 8px 0 0; color: #9da8af; font-size: .79rem; line-height: 1.45; }
     @media (max-width: 460px) {
       body { padding: 18px 10px 36px; }
       .card { padding: 18px; }
       .form-grid { grid-template-columns: 1fr 120px; gap: 0 8px; }
-      .alert-item { align-items: flex-start; }
-      .alert-actions { flex-direction: column; }
       .topbar { align-items: stretch; flex-wrap: wrap; }
       .topbar .quit { width: 100%; }
     }
@@ -657,7 +526,7 @@ HTML_UI = r"""<!DOCTYPE html>
     <section class="card topbar" aria-label="Application controls">
       <div class="topbar-copy">
         <h1>Cursor Ring Controller</h1>
-        <p class="topbar-hint">Manage reminders or close the overlay.</p>
+        <p class="topbar-hint">Manage add-ons or close the overlay.</p>
       </div>
             <button class="quit" id="quit-button" type="button">Quit overlay</button>
     </section>
@@ -685,66 +554,9 @@ HTML_UI = r"""<!DOCTYPE html>
         <h2>Add-ons</h2>
         <span class="count" id="addons-count">Loading…</span>
       </div>
-      <p class="subtle">Drop an add-on executable into the addons folder. It appears here automatically. Its own controls are added only after it connects and registers; they disappear when it disconnects.</p>
+      <p class="subtle">Rubber Ring is the platform; add-ons add everything else. Drop an add-on into the addons folder, or start any program that connects over HTTP (see the README). It appears here while it is connected, with its own controls, and disappears when it disconnects.</p>
       <div id="addons-list" aria-live="polite"></div>
       <div class="addon-message" id="addons-message" role="status" aria-live="polite"></div>
-    </section>
-
-    <section class="card">
-      <div class="section-heading">
-        <h2>Reminders</h2>
-        <span class="count" id="alert-count">0 reminders</span>
-      </div>
-      <p class="subtle">Set reminders for meals, breaks, laundry, or anything else. The overlay displays a notification at the scheduled time.</p>
-
-      <form id="alert-form">
-        <div class="form-grid">
-          <div>
-            <label for="alert-title">What should I remind you?</label>
-            <input id="alert-title" type="text" maxlength="80" placeholder="e.g. Eat lunch" required>
-          </div>
-          <div>
-            <label for="alert-time">Time</label>
-            <input id="alert-time" type="time" value="12:00" required>
-          </div>
-          <div class="wide">
-            <label for="alert-repeat">Repeat</label>
-            <select id="alert-repeat">
-              <option value="daily">Every day</option>
-              <option value="weekdays">Weekdays (Mon–Fri)</option>
-              <option value="once">One time only</option>
-            </select>
-          </div>
-          <div class="wide">
-            <label for="alert-sound">Notification sound</label>
-            <select id="alert-sound">
-              <option value="soothing">Soothing (default)</option>
-              <option value="chime">Soft chime</option>
-              <option value="soft">Soft pulse</option>
-              <option value="success">Success</option>
-              <option value="alert">Alert</option>
-            </select>
-          </div>
-          <div class="wide date-wrap" id="date-wrap" hidden>
-            <label for="alert-date">Date</label>
-            <input id="alert-date" type="date">
-          </div>
-        </div>
-        <div class="controls">
-          <button class="primary" type="submit">Add reminder</button>
-        </div>
-      </form>
-
-      <div class="quick-reminders" aria-label="Reminder examples">
-        <button type="button" data-title="Eat something" data-time="12:00">+ Food · 12:00</button>
-        <button type="button" data-title="Take a break" data-time="15:00">+ Break · 15:00</button>
-        <button type="button" data-title="Do the laundry" data-time="19:00">+ Laundry · 19:00</button>
-      </div>
-
-      <ul id="alert-list" aria-live="polite"></ul>
-      <div id="alert-empty" class="empty">No reminders yet. Add one above to get started.</div>
-      <div id="alert-status" role="status" aria-live="polite"></div>
-      <div class="footer">Reminders are stored on this PC and checked while the overlay is running. One-time reminders automatically mark themselves as done.</div>
     </section>
 
     <section class="card">
@@ -816,7 +628,7 @@ HTML_UI = r"""<!DOCTYPE html>
 
     <section class="card">
       <div class="section-heading"><h2>Notification sounds</h2></div>
-      <p class="subtle">Preview a gentle built-in tone or send a tiny custom sound matrix. The soothing preset is also the default for new reminders.</p>
+      <p class="subtle">Preview a gentle built-in tone or send a tiny custom sound matrix. Add-ons can play these through the platform too.</p>
       <div class="presets sound-presets" aria-label="Sound presets">
         <button class="preset sound-preset" type="button" data-sound="soothing">Soothing</button>
         <button class="preset sound-preset" type="button" data-sound="chime">Soft chime</button>
@@ -840,18 +652,8 @@ HTML_UI = r"""<!DOCTYPE html>
     const colorInput = document.getElementById('ring-color');
     const visibilityButton = document.getElementById('visibility-button');
     const ringStatus = document.getElementById('ring-status');
-    const alertStatus = document.getElementById('alert-status');
-    const alertForm = document.getElementById('alert-form');
-    const alertTitle = document.getElementById('alert-title');
-    const alertTime = document.getElementById('alert-time');
-    const alertRepeat = document.getElementById('alert-repeat');
-    const alertDate = document.getElementById('alert-date');
-    const alertSound = document.getElementById('alert-sound');
     const soundStatus = document.getElementById('sound-status');
     const soundMatrix = document.getElementById('sound-matrix');
-    const dateWrap = document.getElementById('date-wrap');
-    const alertList = document.getElementById('alert-list');
-    const alertEmpty = document.getElementById('alert-empty');
     const horizontalText = document.getElementById('horizontal-text');
     const horizontalColor = document.getElementById('horizontal-color');
     const horizontalOffsetX = document.getElementById('horizontal-offset-x');
@@ -942,19 +744,6 @@ HTML_UI = r"""<!DOCTYPE html>
       button.addEventListener('click', () => applyPreset(button.dataset.text, button.dataset.color));
     });
 
-    alertRepeat.addEventListener('change', () => {
-      const isOneTime = alertRepeat.value === 'once';
-      dateWrap.hidden = !isOneTime;
-      alertDate.required = isOneTime;
-      if (isOneTime && !alertDate.value) {
-        const localToday = new Date();
-        const yyyy = localToday.getFullYear();
-        const mm = String(localToday.getMonth() + 1).padStart(2, '0');
-        const dd = String(localToday.getDate()).padStart(2, '0');
-        alertDate.value = `${yyyy}-${mm}-${dd}`;
-      }
-    });
-
     function numberValue(input, fallback) {
       const value = Number.parseInt(input.value, 10);
       return Number.isFinite(value) ? value : fallback;
@@ -1034,6 +823,7 @@ HTML_UI = r"""<!DOCTYPE html>
         }).join('');
         return `<div class="${wide}"><label>${label}<select data-addon-setting="${escapeHtml(key)}">${options}</select></label>${help}</div>`;
       }
+      if (field.type === 'list') return addonListHtml(field, Array.isArray(value) ? value : []);
       if (field.type === 'json') {
         const jsonValue = typeof value === 'string' ? value : JSON.stringify(value ?? {}, null, 2);
         return `<div class="wide"><label>${label}<textarea rows="7" spellcheck="false" data-addon-setting="${escapeHtml(key)}" data-addon-setting-type="json">${escapeHtml(jsonValue)}</textarea></label>${help}</div>`;
@@ -1052,8 +842,67 @@ HTML_UI = r"""<!DOCTYPE html>
       return `<div class="${wide}"><label>${label}<input type="${inputType}" data-addon-setting="${escapeHtml(key)}" value="${escapeHtml(inputValue)}" ${attrs}></label>${help}</div>`;
     }
 
+    function listCellHtml(column, value) {
+      const key = escapeHtml(column.key || '');
+      const type = column.type || 'text';
+      if (type === 'checkbox') return `<input type="checkbox" data-column="${key}" ${value ? 'checked' : ''} aria-label="${escapeHtml(column.label || column.key)}">`;
+      if (type === 'select') {
+        const options = (column.options || []).map(option => {
+          const optionValue = String(option.value ?? '');
+          return `<option value="${escapeHtml(optionValue)}" ${optionValue === String(value ?? '') ? 'selected' : ''}>${escapeHtml(option.label ?? optionValue)}</option>`;
+        }).join('');
+        return `<select data-column="${key}" aria-label="${escapeHtml(column.label || column.key)}">${options}</select>`;
+      }
+      const inputType = ({ number: 'number', time: 'time', date: 'date' })[type] || 'text';
+      const attrs = [
+        column.max_length !== undefined ? `maxlength="${escapeHtml(column.max_length)}"` : '',
+        column.min !== undefined ? `min="${escapeHtml(column.min)}"` : '',
+        column.max !== undefined ? `max="${escapeHtml(column.max)}"` : '',
+        column.placeholder ? `placeholder="${escapeHtml(column.placeholder)}"` : ''
+      ].filter(Boolean).join(' ');
+      return `<input type="${inputType}" data-column="${key}" value="${escapeHtml(value ?? '')}" aria-label="${escapeHtml(column.label || column.key)}" ${attrs}>`;
+    }
+
+    function listRowHtml(columns, row) {
+      const cells = columns.map(column => {
+        const value = row && row[column.key] !== undefined ? row[column.key] : (column.default ?? (column.type === 'checkbox' ? false : ''));
+        return `<td>${listCellHtml(column, value)}</td>`;
+      }).join('');
+      return `<tr data-list-row>${cells}<td><button type="button" class="secondary list-remove" data-list-remove>Remove</button></td></tr>`;
+    }
+
+    function addonListHtml(field, rows) {
+      const key = escapeHtml(field.key || '');
+      const columns = field.columns || [];
+      const head = columns.map(column => `<th>${escapeHtml(column.label || column.key)}</th>`).join('') + '<th></th>';
+      const body = rows.map(row => listRowHtml(columns, row)).join('');
+      const help = field.description ? `<small class="addon-field-help">${escapeHtml(field.description)}</small>` : '';
+      return `<div class="wide list-editor" data-addon-list="${key}" data-max-rows="${escapeHtml(field.max_rows || 100)}" data-columns="${escapeHtml(JSON.stringify(columns))}">
+        <span class="list-title">${escapeHtml(field.label || field.key)}</span>
+        <div class="list-scroll"><table class="list-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>
+        <div class="list-empty" data-list-empty ${rows.length ? 'hidden' : ''}>Nothing here yet.</div>
+        <button type="button" class="secondary list-add" data-list-add>Add row</button>${help}
+      </div>`;
+    }
+
+    function readAddonList(editor) {
+      const columns = JSON.parse(editor.dataset.columns || '[]');
+      return [...editor.querySelectorAll('[data-list-row]')].map(rowNode => {
+        const row = {};
+        for (const column of columns) {
+          const input = rowNode.querySelector(`[data-column="${CSS.escape(column.key)}"]`);
+          if (!input) continue;
+          if (column.type === 'checkbox') row[column.key] = input.checked;
+          else if (column.type === 'number') row[column.key] = input.value === '' ? '' : Number(input.value);
+          else row[column.key] = input.value;
+        }
+        return row;
+      });
+    }
+
     function addonStateLabel(addon) {
       if (addon.last_error) return ['Error', 'error'];
+      if (addon.connection === 'http') return ['Connected over HTTP', 'running'];
       if (addon.running && addon.integration_status === 'needs-credentials') return ['Password required', 'error'];
       if (addon.running && addon.integration_status === 'connected') return ['Connected', 'running'];
       if (addon.running && addon.integration_status === 'reconnecting') return ['Reconnecting', 'running'];
@@ -1063,10 +912,10 @@ HTML_UI = r"""<!DOCTYPE html>
     }
 
     function renderAddons(items) {
-      addonsCount.textContent = `${items.length} found`;
-      lastAddonSignature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}:${addon.running ? 1 : 0}:${addon.launchable ? 1 : 0}:${addon.file_label || ''}`).join('|');
+      addonsCount.textContent = items.length === 1 ? '1 add-on' : `${items.length} add-ons`;
+      lastAddonSignature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}:${addon.running ? 1 : 0}:${addon.launchable ? 1 : 0}:${addon.connection || ''}:${addon.origin || ''}:${addon.file_label || ''}`).join('|');
       if (!items.length) {
-        addonsList.innerHTML = '<div class="addon-description">No extension files found. Drop an executable into the <code>addons</code> folder beside Rubber Ring Follower. Controls are supplied by the extension itself after it connects.</div>';
+        addonsList.innerHTML = '<div class="addon-description">No add-ons yet. Drop an add-on executable into the <code>addons</code> folder beside Rubber Ring Follower, or start a program that connects over HTTP. Its controls appear here as soon as it is connected.</div>';
         return;
       }
       addonsList.innerHTML = items.map(addon => {
@@ -1075,18 +924,18 @@ HTML_UI = r"""<!DOCTYPE html>
         const actions = addon.registered ? (addon.actions || []).map(action =>
           `<button class="secondary" type="button" data-addon-action="${escapeHtml(action.id)}" data-addon-id="${escapeHtml(addon.id)}">${escapeHtml(action.label || action.id)}</button>`
         ).join('') : '';
-        const message = addon.last_error || (!addon.launchable ? 'Native module detected. Put it beside its add-on executable in the same folder.' : '');
+        const message = addon.last_error || (!addon.launchable && addon.connection !== 'http' ? 'Native module detected. Put it beside its add-on executable in the same folder.' : '');
         return `<article class="addon-item" data-addon-card="${escapeHtml(addon.id)}">
           <div class="addon-heading"><h3 class="addon-name">${escapeHtml(addon.name)}</h3><span class="addon-state ${state[1]}" data-addon-state>${escapeHtml(state[0])}</span></div>
-          <div class="addon-description">${escapeHtml(addon.file_label || '')}</div>
+          <div class="addon-origin">${escapeHtml(addon.origin === 'connection' ? 'Connected over HTTP (no file in the addons folder)' : (addon.connection === 'http' ? `${addon.file_label || 'Add-on'} · connected over HTTP` : (addon.file_label || '')))}</div>
           ${addon.registered ? `<p class="addon-description">${escapeHtml(addon.description || '')}</p>${fields ? `<div class="addon-settings">${fields}</div>` : '<div class="addon-description">This add-on did not contribute any settings.</div>'}` : ''}
           <div class="controls addon-actions">
-            <button class="primary" type="button" data-addon-command="start" data-addon-id="${escapeHtml(addon.id)}" ${addon.running || !addon.launchable ? 'disabled' : ''}>Start</button>
-            <button type="button" data-addon-command="stop" data-addon-id="${escapeHtml(addon.id)}" ${!addon.running ? 'disabled' : ''}>Stop</button>
+            <button class="primary" type="button" data-addon-command="start" data-addon-id="${escapeHtml(addon.id)}" ${addon.running || !addon.launchable ? 'disabled' : ''} ${addon.origin === 'connection' ? 'hidden' : ''}>Start</button>
+            <button type="button" data-addon-command="stop" data-addon-id="${escapeHtml(addon.id)}" ${!addon.running ? 'disabled' : ''}>${addon.connection === 'http' ? 'Disconnect' : 'Stop'}</button>
             ${addon.registered ? '<button class="secondary" type="button" data-addon-command="save" data-addon-id="' + escapeHtml(addon.id) + '">Save</button>' : ''}
           </div>
           ${actions ? `<div class="controls addon-actions">${actions}</div>` : ''}
-          <div class="addon-message ${addon.last_error || !addon.launchable ? 'error' : ''}" data-addon-message>${escapeHtml(message)}</div>
+          <div class="addon-message ${addon.last_error || (!addon.launchable && addon.connection !== 'http') ? 'error' : ''}" data-addon-message>${escapeHtml(message)}</div>
         </article>`;
       }).join('');
     }
@@ -1115,7 +964,7 @@ HTML_UI = r"""<!DOCTYPE html>
       try {
         const result = await request('/addons');
         const items = result.addons || [];
-        const signature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}:${addon.running ? 1 : 0}:${addon.launchable ? 1 : 0}:${addon.file_label || ''}`).join('|');
+        const signature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}:${addon.running ? 1 : 0}:${addon.launchable ? 1 : 0}:${addon.connection || ''}:${addon.origin || ''}:${addon.file_label || ''}`).join('|');
         if (render || signature !== lastAddonSignature) renderAddons(items);
         else updateAddonStatuses(items);
       } catch (error) {
@@ -1127,6 +976,7 @@ HTML_UI = r"""<!DOCTYPE html>
 
     function readAddonSettings(card) {
       const settings = {};
+      card.querySelectorAll('[data-addon-list]').forEach(editor => { settings[editor.dataset.addonList] = readAddonList(editor); });
       card.querySelectorAll('[data-addon-setting]').forEach(input => {
         const key = input.dataset.addonSetting;
         if (input.dataset.addonSettingType === 'json') {
@@ -1149,6 +999,21 @@ HTML_UI = r"""<!DOCTYPE html>
       return result;
     }
 
+    addonsList.addEventListener('click', event => {
+      const editor = event.target.closest('[data-addon-list]');
+      if (!editor) return;
+      const body = editor.querySelector('tbody');
+      const empty = editor.querySelector('[data-list-empty]');
+      if (event.target.closest('[data-list-remove]')) {
+        event.target.closest('[data-list-row]').remove();
+      } else if (event.target.closest('[data-list-add]')) {
+        if (body.rows.length >= Number(editor.dataset.maxRows || 100)) return;
+        body.insertAdjacentHTML('beforeend', listRowHtml(JSON.parse(editor.dataset.columns || '[]'), {}));
+        body.rows[body.rows.length - 1].querySelector('input, select')?.focus();
+      } else return;
+      empty.hidden = body.rows.length > 0;
+    });
+
     addonsList.addEventListener('click', async event => {
       const button = event.target.closest('button[data-addon-id]');
       if (!button) return;
@@ -1160,15 +1025,18 @@ HTML_UI = r"""<!DOCTYPE html>
       try {
         const command = button.dataset.addonCommand;
         let saveResult = null;
+        let finalText = '';
         if (command === 'save' || command === 'start' || button.dataset.addonAction) saveResult = await saveAddon(card);
         if (command === 'start') await request(`/addons/${encodeURIComponent(addonId)}/start`, { method: 'POST', body: '{}' });
         else if (command === 'stop') await request(`/addons/${encodeURIComponent(addonId)}/stop`, { method: 'POST', body: '{}' });
         else if (button.dataset.addonAction) {
           const action = button.dataset.addonAction;
           const result = await request(`/addons/${encodeURIComponent(addonId)}/actions/${encodeURIComponent(action)}`, { method: 'POST', body: '{}' });
-          if (message) message.textContent = result.output || result.message || 'Action completed.';
-        } else if (command === 'save' && message) message.textContent = saveResult?.config?._restarted_to_apply_settings ? 'Settings saved; add-on restarted to apply them.' : 'Settings saved.';
+          finalText = result.output || result.message || 'Action completed.';
+        } else if (command === 'save') finalText = saveResult?.config?._restarted_to_apply ? 'Settings saved; add-on restarted to apply them.' : (saveResult?.config?._sent_to_addon ? 'Settings saved and sent to the connected add-on.' : 'Settings saved.');
         await refreshAddons(true);
+        const freshMessage = addonsList.querySelector(`[data-addon-card="${CSS.escape(addonId)}"] [data-addon-message]`);
+        if (freshMessage && finalText) freshMessage.textContent = finalText;
       } catch (error) {
         if (message) { message.textContent = error.message; message.classList.add('error'); }
       } finally {
@@ -1271,98 +1139,6 @@ HTML_UI = r"""<!DOCTYPE html>
       playSound({ matrix: soundMatrix.value, step_ms: 180, volume: 0.18 }, 'Playing custom sound matrix.');
     });
 
-    function repeatLabel(alert) {
-      if (alert.repeat === 'daily') return 'Every day';
-      if (alert.repeat === 'weekdays') return 'Weekdays';
-      if (alert.repeat === 'once') return alert.completed ? `Done · ${alert.date}` : `Once · ${alert.date}`;
-      return 'Custom';
-    }
-
-    function renderAlerts(alerts) {
-      alertList.replaceChildren();
-      document.getElementById('alert-count').textContent = `${alerts.length} reminder${alerts.length === 1 ? '' : 's'}`;
-      alertEmpty.hidden = alerts.length > 0;
-
-      for (const alert of alerts) {
-        const item = document.createElement('li');
-        item.className = 'alert-item';
-
-        const main = document.createElement('div');
-        main.className = 'alert-main';
-        const title = document.createElement('div');
-        title.className = 'alert-title';
-        title.textContent = `${alert.time}  ·  ${alert.title}`;
-        const meta = document.createElement('div');
-        meta.className = 'alert-meta';
-        meta.textContent = `${repeatLabel(alert)} · Sound: ${alert.sound || 'soothing'}${alert.completed ? ' · Completed' : (alert.enabled ? ' · Enabled' : ' · Paused')}`;
-        main.append(title, meta);
-
-        const actions = document.createElement('div');
-        actions.className = 'alert-actions';
-        const toggle = document.createElement('button');
-        toggle.type = 'button';
-        toggle.textContent = alert.completed ? 'Done' : (alert.enabled ? 'Pause' : 'Enable');
-        toggle.disabled = Boolean(alert.completed);
-        toggle.addEventListener('click', () => changeAlert(alert.id, 'toggle'));
-        const remove = document.createElement('button');
-        remove.type = 'button';
-        remove.className = 'delete';
-        remove.textContent = 'Delete';
-        remove.addEventListener('click', () => changeAlert(alert.id, 'delete'));
-        actions.append(toggle, remove);
-        item.append(main, actions);
-        alertList.append(item);
-      }
-    }
-
-    async function loadAlerts() {
-      try {
-        const result = await request('/alerts');
-        renderAlerts(result.alerts || []);
-      } catch (error) {
-        setStatus(alertStatus, `Could not load reminders: ${error.message}`, true);
-      }
-    }
-
-    async function changeAlert(id, action) {
-      try {
-        await request(`/alerts/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: '{}' });
-        await loadAlerts();
-        setStatus(alertStatus, action === 'delete' ? 'Reminder deleted.' : 'Reminder updated.');
-      } catch (error) {
-        setStatus(alertStatus, error.message, true);
-      }
-    }
-
-    alertForm.addEventListener('submit', async event => {
-      event.preventDefault();
-      const payload = {
-        title: alertTitle.value,
-        time: alertTime.value,
-        repeat: alertRepeat.value,
-        date: alertRepeat.value === 'once' ? alertDate.value : null,
-        sound: alertSound.value
-      };
-      try {
-        await request('/alerts', { method: 'POST', body: JSON.stringify(payload) });
-        await loadAlerts();
-        setStatus(alertStatus, 'Reminder saved.');
-        alertTitle.value = '';
-      } catch (error) {
-        setStatus(alertStatus, error.message, true);
-      }
-    });
-
-    document.querySelectorAll('.quick-reminders button').forEach(button => {
-      button.addEventListener('click', () => {
-        alertTitle.value = button.dataset.title;
-        alertTime.value = button.dataset.time;
-        alertRepeat.value = 'daily';
-        alertRepeat.dispatchEvent(new Event('change'));
-        alertTitle.focus();
-      });
-    });
-
     document.getElementById('quit-button').addEventListener('click', async () => {
       if (!window.confirm('Close Rubber Ring and stop its add-ons?')) return;
       try {
@@ -1373,7 +1149,6 @@ HTML_UI = r"""<!DOCTYPE html>
       }
     });
 
-    loadAlerts();
     loadVisualLayers();
     loadOverlayScale();
     refreshAddons(true);
@@ -1817,7 +1592,7 @@ class RingHTTPServer(ThreadingHTTPServer):
 
 
 class RingAPIHandler(BaseHTTPRequestHandler):
-    """Serve the local control panel and accept overlay/reminder updates."""
+    """Serve the local control panel and accept overlay updates."""
 
     server_version = "RubberRing/2.2"
 
@@ -1885,6 +1660,30 @@ class RingAPIHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _route_addons(self, method: str, parsed) -> bool:
+        """Add-on platform routes (folder add-ons and HTTP connections); see rubber_ring/addon_api.py."""
+        if addon_api is None:
+            if parsed.path == "/addons" or parsed.path.startswith(("/v1/addons/", "/addons/")):
+                self._send_json(503, {"error": "The add-on runtime is unavailable.",
+                                      "detail": str(ADDON_HOST_IMPORT_ERROR or "")})
+                return True
+            return False
+        try:
+            result = addon_api.route(
+                getattr(self.server, "addon_host", None), self._runtime_state(), method, parsed.path, parsed.query,
+                lambda name: self.headers.get(name, ""), self._read_json)
+        except Exception as error:  # a malformed request must never take the handler thread down
+            self._send_json(500, {"error": f"Add-on request failed: {type(error).__name__}: {error}"})
+            return True
+        if result is None:
+            return False
+        status, payload = result
+        if status == 503 and parsed.path == "/addons":
+            payload = {**payload, "error": "Add-on host is unavailable. Check renderer.log for the startup error.",
+                       "detail": getattr(self.server, "addon_host_error", "")}
+        self._send_json(status, payload)
+        return True
+
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204)
         self.send_header("Allow", "GET, POST, OPTIONS")
@@ -1910,26 +1709,7 @@ class RingAPIHandler(BaseHTTPRequestHandler):
         if path in {"/dashboard", "/dashboard/"}:
             self._send_static("dashboard.html", "text/html; charset=utf-8")
             return
-        if path == "/addons":
-            manager = getattr(self.server, "addon_host", None)
-            if manager is None:
-                detail = getattr(self.server, "addon_host_error", "")
-                self._send_json(503, {
-                    "error": "Add-on host is unavailable. Check renderer.log for the startup error.",
-                    "detail": detail,
-                })
-                return
-            runtime = self._runtime_state()
-            integrations = {}
-            if runtime is not None:
-                with runtime.lock:
-                    integrations = dict(runtime.integrations)
-            try:
-                self._send_json(200, manager.list_addons(integrations))
-            except Exception as error:
-                self._send_json(500, {
-                    "error": f"Could not discover add-ons: {type(error).__name__}: {error}"
-                })
+        if self._route_addons("GET", parsed):
             return
         if path == "/v1/source/state":
             runtime = self._runtime_state()
@@ -1948,9 +1728,11 @@ class RingAPIHandler(BaseHTTPRequestHandler):
             return
         if path == "/v1/health":
             runtime = self._runtime_state()
+            host = getattr(self.server, "addon_host", None)
             self._send_json(200, {
                 "status": "ok", "version": "1.3.0",
                 "uptime_seconds": round(time.time() - runtime.started, 1) if runtime is not None else 0,
+                "addon_config_dir": str(host.config_dir) if host is not None else "",
             })
             return
         if path == "/v1/diagnostics":
@@ -1973,9 +1755,6 @@ class RingAPIHandler(BaseHTTPRequestHandler):
                 "maximum": MAX_UI_SCALE,
                 "step": 0.05,
             })
-            return
-        if path == "/alerts":
-            self._send_json(200, {"alerts": alert_store.list_alerts()})
             return
         if path == "/sounds":
             self._send_json(200, {
@@ -2035,75 +1814,7 @@ class RingAPIHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
 
-        addon_host = getattr(self.server, "addon_host", None)
-        if path == "/v1/addons/register":
-            if addon_host is None:
-                self._send_json(503, {"error": "The add-on runtime is unavailable."})
-                return
-            try:
-                payload = self._read_json()
-                if not isinstance(payload, dict):
-                    raise ValueError("Registration body must be an object.")
-                addon_id = str(payload.get("addon_id", ""))
-                manifest = payload.get("manifest")
-                token = self.headers.get("X-Rubber-Ring-Addon-Token", "")
-                result = addon_host.register_runtime(addon_id, token, manifest)
-                runtime = self._runtime_state()
-                if runtime is not None:
-                    with runtime.lock:
-                        runtime.integrations[addon_id] = {"status": "registered", "updated_at": time.time()}
-                self._send_json(200, result)
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, PermissionError, OSError) as error:
-                self._send_json(400, {"error": str(error)})
-            return
-
-        if path == "/v1/addons/heartbeat":
-            if addon_host is None:
-                self._send_json(503, {"error": "The add-on runtime is unavailable."})
-                return
-            try:
-                payload = self._read_json()
-                if not isinstance(payload, dict):
-                    raise ValueError("Heartbeat body must be an object.")
-                addon_id = str(payload.get("addon_id", ""))
-                token = self.headers.get("X-Rubber-Ring-Addon-Token", "")
-                self._send_json(200, addon_host.heartbeat(addon_id, token))
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, PermissionError, OSError) as error:
-                self._send_json(403, {"error": str(error)})
-            return
-
-        addon_match = re.fullmatch(r"/addons/([a-z0-9-]+)/(start|stop|config)", path)
-        action_match = re.fullmatch(r"/addons/([a-z0-9-]+)/actions/([a-z0-9-]+)", path)
-        if addon_match or action_match:
-            if addon_host is None:
-                self._send_json(503, {"error": "The add-on runtime is unavailable."})
-                return
-            try:
-                payload = self._read_json() if int(self.headers.get("Content-Length", "0") or 0) else {}
-                if addon_match:
-                    addon_id, operation = addon_match.groups()
-                    if operation == "start":
-                        result = addon_host.start(addon_id)
-                        self._send_json(202, {"started": True, **result})
-                    elif operation == "stop":
-                        result = addon_host.stop(addon_id)
-                        runtime = self._runtime_state()
-                        if runtime is not None:
-                            with runtime.lock:
-                                if addon_id in runtime.integrations:
-                                    runtime.integrations[addon_id] = {
-                                        "status": "stopped", "updated_at": time.time(),
-                                    }
-                        self._send_json(200, {"stopped": True, **result})
-                    else:
-                        config = addon_host.save_config(addon_id, payload)
-                        self._send_json(200, {"saved": True, "config": config})
-                else:
-                    addon_id, action_id = action_match.groups()
-                    result = addon_host.run_action(addon_id, action_id)
-                    self._send_json(200, result)
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RuntimeError, OSError, TimeoutError, subprocess.TimeoutExpired) as error:
-                self._send_json(400, {"error": str(error)})
+        if self._route_addons("POST", urlparse(self.path)):
             return
 
         if path in {"/v1/events", "/v1/position", "/v1/profiles", "/v1/diagnostics", "/v1/integrations"}:
@@ -2155,17 +1866,6 @@ class RingAPIHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"error": f"Internal API error: {error}"})
             return
 
-        if path == "/alerts/claim-due":
-            try:
-                self._read_json() if int(self.headers.get("Content-Length", "0") or 0) else {}
-                due = alert_store.claim_due(datetime.now())
-                for alert in due:
-                    update_queue.put({"action": "alert", "alert": alert})
-                self._send_json(200, {"fired": len(due)})
-            except (OSError, ValueError) as error:
-                self._send_json(500, {"error": f"Could not check reminders: {error}"})
-            return
-
         if path == "/scale":
             try:
                 payload = normalize_overlay_scale_payload(self._read_json())
@@ -2207,6 +1907,18 @@ class RingAPIHandler(BaseHTTPRequestHandler):
                 payload = self._read_json()
                 result = queue_overlay_alert(payload)
                 self._send_json(202, result)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+                self._send_json(400, {"error": str(error)})
+            return
+
+        if path == "/v1/toast":
+            # Platform service for add-ons: show a notification card (and play a preset sound).
+            try:
+                if normalize_toast is None:
+                    raise ValueError("The toast service is unavailable.")
+                alert = normalize_toast(self._read_json(), SOUND_PRESETS)
+                update_queue.put({"action": "alert", "alert": alert})
+                self._send_json(202, {"queued": True, **alert})
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
                 self._send_json(400, {"error": str(error)})
             return
@@ -2286,42 +1998,6 @@ class RingAPIHandler(BaseHTTPRequestHandler):
                 })
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
                 self._send_json(400, {"error": str(error)})
-            return
-
-        if path == "/alerts":
-            try:
-                payload = self._read_json()
-                if not isinstance(payload, dict):
-                    raise ValueError("The request body must be a JSON object.")
-                alert = alert_store.add(
-                    title=str(payload.get("title", "")),
-                    time_text=str(payload.get("time", "")),
-                    repeat=str(payload.get("repeat", "daily")),
-                    date_text=(str(payload["date"]) if payload.get("date") else None),
-                    sound=str(payload.get("sound", "soothing")),
-                )
-                self._send_json(201, {"alert": alert})
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
-                self._send_json(400, {"error": str(error)})
-            except OSError as error:
-                self._send_json(500, {"error": f"Could not save reminders: {error}"})
-            return
-
-        match = re.fullmatch(r"/alerts/([a-f0-9]{32})/(toggle|delete)", path)
-        if match:
-            alert_id, action = match.groups()
-            try:
-                if action == "toggle":
-                    updated = alert_store.toggle(alert_id)
-                    if updated is None:
-                        self._send_json(404, {"error": "Reminder not found."})
-                    else:
-                        self._send_json(200, {"alert": updated})
-                else:
-                    deleted = alert_store.delete(alert_id)
-                    self._send_json(200 if deleted else 404, {"deleted": deleted})
-            except OSError as error:
-                self._send_json(500, {"error": f"Could not update reminders: {error}"})
             return
 
         self._send_json(404, {"error": "Endpoint not found"})
@@ -2643,7 +2319,7 @@ class RubberRingFollower:
                         "The GPU renderer module could not be imported: "
                         f"{GPU_RENDERER_IMPORT_ERROR!r}"
                     )
-                # The hidden Tk root still owns the HTTP/reminder event loop.
+                # The hidden Tk root still owns the HTTP event loop.
                 # The visible, click-through desktop surface is a separate
                 # transparent OpenGL window rendered in GPU batches.
                 self.root.withdraw()
@@ -3899,7 +3575,7 @@ class RubberRingFollower:
             ),
             self.canvas.create_text(
                 left + self._ui(22), top + self._ui(22),
-                text=f"REMINDER  ·  {time_text}",
+                text=f"{str(alert.get('label', 'REMINDER'))}  ·  {time_text}",
                 anchor="w", fill="#00FFAA",
                 font=self._ui_font(("Segoe UI", 9, "bold")),
             ),
@@ -3921,7 +3597,7 @@ class RubberRingFollower:
         sound_name = str(alert.get("sound", "soothing")).strip().lower()
         if sound_name not in SOUND_PRESETS:
             sound_name = "soothing"
-        if play_sound:
+        if play_sound and sound_name != "none":
             try:
                 self.sound_player.play(normalize_sound_payload({"preset": sound_name}))
             except ValueError:
