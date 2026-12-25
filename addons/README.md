@@ -60,7 +60,6 @@ RUBBER_RING_ADDON_ID
 RUBBER_RING_ADDON_CONFIG
 RUBBER_RING_ADDON_REGISTRATION_TOKEN
 RUBBER_RING_ADDON_REGISTER_URL
-```
 
 The SDK sends `POST /v1/addons/register` with the add-on ID and UI schema, authenticated by the `X-Rubber-Ring-Addon-Token` header. The token is random per process lifetime and is invalidated when the add-on stops. Add-ons should not invent their own registration tokens or expose this endpoint outside loopback.
 

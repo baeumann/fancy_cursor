@@ -2010,7 +2010,7 @@ class RingAPIHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
 
         addon_manager = getattr(self.server, "addon_manager", None)
-        if path == "/v1/addons/register":
+        if (path == "/v1/addons/register"):
             if addon_manager is None:
                 self._send_json(503, {"error": "Add-on manager is unavailable."})
                 return

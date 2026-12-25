@@ -4,6 +4,7 @@ The manifest only describes how a component is discovered and launched.
 Each running add-on contributes its own settings/actions to the main web UI by
 calling the registration endpoint through ``rubber_ring.addon_sdk``.
 """
+"""
 from __future__ import annotations
 
 import copy
@@ -345,25 +346,42 @@ class AddonManager:
 
     def _executable(self, descriptor: dict[str, Any]) -> Path | None:
         executable = descriptor.get("binary") if os.name == "nt" else descriptor.get("binary_unix", descriptor.get("binary"))
-        if not executable: return None
+        if not executable:
+            return None
         binary_name = Path(str(executable)).name
-        candidates = [self.install_dir / executable, self.install_dir / descriptor.get("legacy_folder", "") / binary_name,
-                      self.install_dir / binary_name, self.install_dir / "dist" / executable, self.source_dir / "dist" / executable]
+        candidates = [
+            self.install_dir / executable,
+            self.install_dir / descriptor.get("legacy_folder", "") / binary_name,
+            self.install_dir / binary_name,
+            self.install_dir / "dist" / executable,
+            self.source_dir / "dist" / executable,
+        ]
         for candidate in candidates:
-            if candidate.is_file(): return candidate.resolve()
+            if candidate.is_file():
+                return candidate.resolve()
+
+        # GitHub release assets use platform-qualified filenames (for example
+        # RubberRingOBSCompanion-windows-X64.exe). Accept an extracted asset
+        # beside the base application as well as the normal build subfolder.
         stem = Path(binary_name).stem
-        if os.name == "nt": patterns = (f"{stem}-windows-*.exe",)
-        elif sys.platform == "darwin": patterns = (f"{stem}-macos-*",)
-        else: patterns = (f"{stem}-linux-*",)
+        if os.name == "nt":
+            patterns = (f"{stem}-windows-*.exe",)
+        elif sys.platform == "darwin":
+            patterns = (f"{stem}-macos-*",)
+        else:
+            patterns = (f"{stem}-linux-*",)
         for pattern in patterns:
             for candidate in sorted(self.install_dir.glob(pattern)):
-                if not candidate.is_file() or candidate.name.endswith((".zip", ".tar.gz", ".sha256")): continue
-                if os.name != "nt" and not os.access(candidate, os.X_OK): continue
+                if not candidate.is_file() or candidate.name.endswith((".zip", ".tar.gz", ".sha256")):
+                    continue
+                if os.name != "nt" and not os.access(candidate, os.X_OK):
+                    continue
                 return candidate.resolve()
         return None
 
     def _is_available(self, descriptor: dict[str, Any]) -> bool:
-        if self._executable(descriptor) is not None: return True
+        if self._executable(descriptor) is not None:
+            return True
         source_relative = descriptor.get("source")
         source = self.source_dir / str(source_relative) if source_relative else None
         runtime_name = Path(sys.executable).stem.lower()

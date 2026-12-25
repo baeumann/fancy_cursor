@@ -70,7 +70,6 @@ def run(api_url: str, config: dict) -> int:
         return 2
 
     register_addon(ADDON_MANIFEST, api_url=api_url, addon_id="scheduler")
-
     while not STOP.is_set():
         try:
             result = request_json(api_url, "/alerts/claim-due", {})
