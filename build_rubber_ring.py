@@ -78,6 +78,7 @@ SCHEDULER_APP_NAME = "RubberRingScheduler"
 SCHEDULER_PRODUCT_NAME = "Rubber Ring Reminder Scheduler"
 SCHEDULER_FILE_DESCRIPTION = "Reminder scheduling add-on for Rubber Ring Follower"
 SCHEDULER_DIST_DIR = DIST_DIR / "scheduler-addon"
+ADDONS_RUNTIME_DIR = DIST_DIR / "addons"
 
 
 def run(command: list[str], *, description: str) -> None:
@@ -85,6 +86,18 @@ def run(command: list[str], *, description: str) -> None:
     print(f"\n[build] {description}", flush=True)
     print("        " + subprocess.list2cmdline(command), flush=True)
     subprocess.run(command, cwd=SCRIPT_DIR, check=True)
+
+
+def install_addon_artifact(artifact: Path, addon_id: str) -> Path:
+    """Install a freshly built add-on into the drop-in runtime directory."""
+    target_dir = ADDONS_RUNTIME_DIR / addon_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / artifact.name
+    shutil.copy2(artifact, target)
+    if artifact.suffix.lower() == ".bin":
+        target.chmod(target.stat().st_mode | 0o111)
+    print(f"[build] Installed add-on for runtime discovery: {target}", flush=True)
+    return target
 
 
 def detect_host() -> str:
@@ -179,6 +192,7 @@ def clean_previous_output() -> None:
             AUDIO_VISUALIZER_DIST_DIR.resolve(),
             OBS_COMPANION_DIST_DIR.resolve(),
             SCHEDULER_DIST_DIR.resolve(),
+            ADDONS_RUNTIME_DIR.resolve(),
         }:
             continue
         print(f"[build] Removing previous build output: {child}", flush=True)
@@ -328,6 +342,7 @@ def build_twitch_addon(*, host: str, version: str, skip_install: bool) -> int:
         )
         return 1
 
+    install_addon_artifact(artifact, "twitch-alerts")
     print("\n" + "=" * 68)
     print(" TWITCH ADD-ON BUILD SUCCESSFUL")
     print("=" * 68)
@@ -414,6 +429,7 @@ def build_twitch_chat_addon(*, host: str, version: str, skip_install: bool) -> i
     if artifact is None:
         print(f"ERROR: Twitch chat executable was not found inside {TWITCH_CHAT_DIST_DIR}.", file=sys.stderr)
         return 1
+    install_addon_artifact(artifact, "twitch-chat")
     print("\nTWITCH CHAT ADD-ON BUILD SUCCESSFUL")
     print(f"Artifact: {artifact}")
     print("Run this executable separately when you want chat bubbles beside the cursor.")
@@ -569,6 +585,7 @@ def build_audio_visualizer(*, host: str, version: str, skip_install: bool) -> in
     if artifact is None:
         print(f"ERROR: Audio visualizer executable was not found inside {AUDIO_VISUALIZER_DIST_DIR}.", file=sys.stderr)
         return 1
+    install_addon_artifact(artifact, "audio-visualizer")
     print("\nAUDIO VISUALIZER BUILD SUCCESSFUL")
     print(f"Artifact: {artifact}")
     print("Run with --list-devices to inspect capture devices; --demo tests the overlay without audio.")
@@ -611,7 +628,7 @@ def clean_obs_companion_output() -> None:
 def make_obs_companion_command(*, host: str, version: str) -> list[str]:
     """Create a one-file executable with visible manual diagnostics.
 
-    AddonManager still launches this executable without a console window on
+    The generic add-on host launches this executable without a console window on
     Windows, while direct Command Prompt launches remain attached and readable.
     """
     output_name = OBS_COMPANION_APP_NAME + (".exe" if host == "windows" else ".bin")
@@ -648,7 +665,7 @@ def find_obs_companion_artifact(*, host: str) -> Path | None:
 
 
 def build_obs_companion(*, host: str, version: str, skip_install: bool) -> int:
-    """Build the optional OBS Companion executable used by the main app's plug-in card."""
+    """Build the optional OBS Companion executable discovered from the main app's addons/ directory."""
     if not OBS_COMPANION_SOURCE_FILE.is_file():
         print(f"ERROR: Missing {OBS_COMPANION_SOURCE_FILE}", file=sys.stderr)
         return 2
@@ -678,9 +695,10 @@ def build_obs_companion(*, host: str, version: str, skip_install: bool) -> int:
     if artifact is None:
         print(f"ERROR: OBS Companion executable was not found inside {OBS_COMPANION_DIST_DIR}.", file=sys.stderr)
         return 1
+    install_addon_artifact(artifact, "obs-companion")
     print("\nOBS COMPANION BUILD SUCCESSFUL")
     print(f"Artifact: {artifact}")
-    print("Place RubberRingOBSCompanion.exe beside RubberRingFollower.exe or in its obs-companion folder.")
+    print("The executable is also copied to dist/addons/obs-companion/ for automatic discovery.")
     print(f"Output directory: {OBS_COMPANION_DIST_DIR}")
     return 0
 
@@ -737,6 +755,7 @@ def build_scheduler_addon(*, host: str, version: str, skip_install: bool) -> int
     if not artifact.is_file():
         print(f"ERROR: Reminder Scheduler executable not found: {artifact}", file=sys.stderr)
         return 1
+    install_addon_artifact(artifact, "scheduler")
     print("\nREMINDER SCHEDULER ADD-ON BUILD SUCCESSFUL")
     print(f"Artifact: {artifact}")
     return 0
@@ -775,7 +794,6 @@ def make_command(
         "--include-package-data=pyglet",
         "--include-package=rubber_ring",
         "--include-data-dir=" + str(SCRIPT_DIR / "obs" / "browser_source") + "=obs/browser_source",
-        "--include-data-file=" + str(SCRIPT_DIR / "addons" / "manifest.json") + "=addons/manifest.json",
         "--output-dir=" + str(DIST_DIR),
         "--output-filename=" + output_name,
         "--product-name=" + PRODUCT_NAME,
@@ -901,6 +919,14 @@ def package_windows_standalone(artifact: Path, version: str) -> Path:
         for path in sorted(bundle_dir.rglob("*")):
             if path.is_file():
                 package.write(path, Path(APP_NAME) / path.relative_to(bundle_dir))
+
+        # Include discovered add-ons beside the standalone app so the same
+        # drop-in folder architecture works in the ZIP distribution.
+        if ADDONS_RUNTIME_DIR.is_dir():
+            for path in sorted(ADDONS_RUNTIME_DIR.rglob("*")):
+                if path.is_file():
+                    destination = Path(APP_NAME) / "addons" / path.relative_to(ADDONS_RUNTIME_DIR)
+                    package.write(path, destination)
 
     digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
     checksum_path = archive_path.with_suffix(archive_path.suffix + ".sha256")
@@ -1203,6 +1229,21 @@ def main() -> int:
         )
         if result != 0:
             return result
+
+    # The main standalone build is performed before the add-on builds. Repack
+    # after all targets finish so the ZIP contains the complete drop-in addons/
+    # tree rather than only whichever add-ons happened to exist beforehand.
+    if build_all and host == "windows" and args.standalone:
+        main_artifact = find_artifact(host=host, standalone=True)
+        if main_artifact is None:
+            print("ERROR: Main standalone executable disappeared before final packaging.", file=sys.stderr)
+            return 1
+        try:
+            final_package = package_windows_standalone(main_artifact, args.version)
+            print(f"[build] Final standalone package refreshed with all add-ons: {final_package}", flush=True)
+        except (OSError, RuntimeError) as error:
+            print(f"ERROR: Could not package final standalone build: {error}", file=sys.stderr)
+            return 1
 
     print("\n" + "=" * 68)
     print(" ALL REQUESTED BUILDS COMPLETED SUCCESSFULLY")

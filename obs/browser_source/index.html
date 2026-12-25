@@ -1,18 +1,19 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Rubber Ring OBS Overlay</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rubber Ring Follower · OBS</title>
 <style>
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent!important}
-canvas{display:block;position:absolute;inset:0;width:100%;height:100%;background:transparent}
-#toast{position:absolute;left:50%;top:9%;transform:translate(-50%,-12px);opacity:0;max-width:70vw;padding:12px 20px;border:1px solid rgba(255,255,255,.2);border-radius:14px;background:rgba(12,12,22,.78);color:#fff;font:600 19px/1.35 system-ui,sans-serif;letter-spacing:.01em;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.24);backdrop-filter:blur(12px);transition:opacity .22s ease,transform .22s ease;pointer-events:none;white-space:pre-wrap}
-#toast.visible{opacity:1;transform:translate(-50%,0)}
-#status{position:absolute;right:10px;bottom:8px;color:rgba(255,255,255,.0);font:10px system-ui;pointer-events:none}
+body{background-color:rgba(0,0,0,0)!important}
+canvas{display:block;position:absolute;inset:0;width:100%;height:100%;background:transparent!important}
+#status{position:absolute;right:10px;bottom:8px;color:rgba(255,255,255,0);font:10px system-ui;pointer-events:none}
 </style>
 </head>
 <body>
-<canvas id="overlay"></canvas><canvas id="overlayFallback" style="display:none"></canvas><div id="toast"></div><div id="status">Rubber Ring</div>
+<canvas id="overlay"></canvas>
+<div id="status">Rubber Ring</div>
 <script src="/obs/overlay-script.js"></script>
 </body>
 </html>

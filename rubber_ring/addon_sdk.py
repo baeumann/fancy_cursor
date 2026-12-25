@@ -80,8 +80,9 @@ def register_addon(
     """Register a runtime UI schema with the base app.
 
     ``RUBBER_RING_ADDON_ID`` and ``RUBBER_RING_ADDON_REGISTRATION_TOKEN`` are
-    injected by the base Add-on Manager. Direct/manual launches still work,
-    but cannot modify the base UI unless launched by that manager.
+    injected by the base app when it launches a discovered binary from the
+    addons/ directory. The base app has no plug-in catalogue: the running
+    process contributes its own name, controls and actions through this call.
     """
     resolved_id = addon_id or os.getenv("RUBBER_RING_ADDON_ID", "").strip()
     token = os.getenv("RUBBER_RING_ADDON_REGISTRATION_TOKEN", "").strip()

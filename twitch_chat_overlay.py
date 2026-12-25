@@ -234,7 +234,7 @@ async def main(argv: list[str] | None = None) -> int:
                 args.duration = float(stored.get("duration", args.duration))
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             pass
-    register_addon(ADDON_MANIFEST, api_url=RING_BASE_URL, addon_id="twitch-chat")
+    register_addon(ADDON_MANIFEST, api_url=RING_BASE_URL)
 
     if not 2 <= args.duration <= 120:
         LOGGER.error("--duration must be between 2 and 120 seconds.")

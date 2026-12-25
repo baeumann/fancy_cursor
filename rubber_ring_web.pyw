@@ -49,13 +49,13 @@ except ImportError:  # pragma: no cover - only available on Windows
 # Add-ons are independent processes. The base app owns the only HTTP server,
 # the shared event state and the extension points used by add-on settings UI.
 # Keep imports isolated: a profile/renderer import problem must not disable the
-# Add-on Manager and make the entire Add-ons panel report "Unavailable".
+# add-on host and make the entire Add-ons panel report "Unavailable".
 try:
-    from rubber_ring.addons import AddonManager
-    ADDON_MANAGER_IMPORT_ERROR: Exception | None = None
-except Exception as addon_manager_import_error:  # pragma: no cover - damaged optional package
-    AddonManager = None  # type: ignore[assignment,misc]
-    ADDON_MANAGER_IMPORT_ERROR = addon_manager_import_error
+    from rubber_ring.addons import AddonHost
+    ADDON_HOST_IMPORT_ERROR: Exception | None = None
+except Exception as addon_host_import_error:  # pragma: no cover - damaged optional package
+    AddonHost = None  # type: ignore[assignment,misc]
+    ADDON_HOST_IMPORT_ERROR = addon_host_import_error
 
 try:
     from rubber_ring.profiles import ProfileStore
@@ -685,7 +685,7 @@ HTML_UI = r"""<!DOCTYPE html>
         <h2>Add-ons</h2>
         <span class="count" id="addons-count">Loading…</span>
       </div>
-      <p class="subtle">Start optional integrations here and configure them in one place. Add-ons contribute their settings to this panel; they do not need a separate web server or settings window.</p>
+      <p class="subtle">Drop an add-on executable into the addons folder. It appears here automatically. Its own controls are added only after it connects and registers; they disappear when it disconnects.</p>
       <div id="addons-list" aria-live="polite"></div>
       <div class="addon-message" id="addons-message" role="status" aria-live="polite"></div>
     </section>
@@ -1058,33 +1058,35 @@ HTML_UI = r"""<!DOCTYPE html>
       if (addon.running && addon.integration_status === 'connected') return ['Connected', 'running'];
       if (addon.running && addon.integration_status === 'reconnecting') return ['Reconnecting', 'running'];
       if (addon.running) return ['Running', 'running'];
-      return [addon.installed ? 'Stopped' : 'Not installed', ''];
+      if (!addon.launchable) return ['Native module', ''];
+      return [addon.running ? 'Connecting…' : 'Available', ''];
     }
 
     function renderAddons(items) {
-      addonsCount.textContent = `${items.length} add-ons`;
-      lastAddonSignature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}`).join('|');
+      addonsCount.textContent = `${items.length} found`;
+      lastAddonSignature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}:${addon.running ? 1 : 0}:${addon.launchable ? 1 : 0}:${addon.file_label || ''}`).join('|');
+      if (!items.length) {
+        addonsList.innerHTML = '<div class="addon-description">No extension files found. Drop an executable into the <code>addons</code> folder beside Rubber Ring Follower. Controls are supplied by the extension itself after it connects.</div>';
+        return;
+      }
       addonsList.innerHTML = items.map(addon => {
         const state = addonStateLabel(addon);
-        const fields = (addon.settings || []).map(field => addonFieldHtml(field, addon.config || {})).join('');
-        const actions = (addon.actions || []).map(action =>
+        const fields = addon.registered ? (addon.settings || []).map(field => addonFieldHtml(field, addon.config || {})).join('') : '';
+        const actions = addon.registered ? (addon.actions || []).map(action =>
           `<button class="secondary" type="button" data-addon-action="${escapeHtml(action.id)}" data-addon-id="${escapeHtml(addon.id)}">${escapeHtml(action.label || action.id)}</button>`
-        ).join('');
-        const message = addon.last_error || (addon.integration_status === 'needs-credentials' && addon.id === 'obs-companion'
-          ? 'OBS requires a WebSocket password. Enter it below and save settings; the companion will restart automatically.'
-          : (addon.installed ? '' : 'Executable not found. Build or install this add-on beside Rubber Ring Follower.'));
+        ).join('') : '';
+        const message = addon.last_error || (!addon.launchable ? 'Native module detected. Put it beside its add-on executable in the same folder.' : '');
         return `<article class="addon-item" data-addon-card="${escapeHtml(addon.id)}">
           <div class="addon-heading"><h3 class="addon-name">${escapeHtml(addon.name)}</h3><span class="addon-state ${state[1]}" data-addon-state>${escapeHtml(state[0])}</span></div>
-          <p class="addon-description">${escapeHtml(addon.description || '')}</p>
-          ${fields ? `<div class="addon-settings">${fields}</div>` : `<div class="addon-description">${addon.registered ? 'This add-on has no configurable controls.' : (addon.running ? 'Waiting for this add-on to register its controls…' : 'Start this add-on to load the controls it provides.')}</div>`}
-          <label class="addon-check"><input type="checkbox" data-addon-auto-start ${addon.config?.auto_start ? 'checked' : ''}> Start automatically with Rubber Ring</label>
+          <div class="addon-description">${escapeHtml(addon.file_label || '')}</div>
+          ${addon.registered ? `<p class="addon-description">${escapeHtml(addon.description || '')}</p>${fields ? `<div class="addon-settings">${fields}</div>` : '<div class="addon-description">This add-on did not contribute any settings.</div>'}` : ''}
           <div class="controls addon-actions">
-            <button class="primary" type="button" data-addon-command="start" data-addon-id="${escapeHtml(addon.id)}" ${addon.running || !addon.installed ? 'disabled' : ''}>Start</button>
+            <button class="primary" type="button" data-addon-command="start" data-addon-id="${escapeHtml(addon.id)}" ${addon.running || !addon.launchable ? 'disabled' : ''}>Start</button>
             <button type="button" data-addon-command="stop" data-addon-id="${escapeHtml(addon.id)}" ${!addon.running ? 'disabled' : ''}>Stop</button>
-            <button class="secondary" type="button" data-addon-command="save" data-addon-id="${escapeHtml(addon.id)}">Save settings</button>
+            ${addon.registered ? '<button class="secondary" type="button" data-addon-command="save" data-addon-id="' + escapeHtml(addon.id) + '">Save</button>' : ''}
           </div>
           ${actions ? `<div class="controls addon-actions">${actions}</div>` : ''}
-          <div class="addon-message ${addon.last_error ? 'error' : ''}" data-addon-message>${escapeHtml(message)}</div>
+          <div class="addon-message ${addon.last_error || !addon.launchable ? 'error' : ''}" data-addon-message>${escapeHtml(message)}</div>
         </article>`;
       }).join('');
     }
@@ -1099,7 +1101,7 @@ HTML_UI = r"""<!DOCTYPE html>
         stateNode.className = `addon-state ${state[1]}`;
         const start = card.querySelector('[data-addon-command="start"]');
         const stop = card.querySelector('[data-addon-command="stop"]');
-        if (start) start.disabled = addon.running || !addon.installed;
+        if (start) start.disabled = addon.running || !addon.launchable;
         if (stop) stop.disabled = !addon.running;
         const message = card.querySelector('[data-addon-message]');
         if (addon.last_error) {
@@ -1113,7 +1115,7 @@ HTML_UI = r"""<!DOCTYPE html>
       try {
         const result = await request('/addons');
         const items = result.addons || [];
-        const signature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}`).join('|');
+        const signature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}:${addon.running ? 1 : 0}:${addon.launchable ? 1 : 0}:${addon.file_label || ''}`).join('|');
         if (render || signature !== lastAddonSignature) renderAddons(items);
         else updateAddonStatuses(items);
       } catch (error) {
@@ -1134,7 +1136,7 @@ HTML_UI = r"""<!DOCTYPE html>
           settings[key] = input.type === 'checkbox' ? input.checked : (input.type === 'number' ? Number(input.value) : input.value);
         }
       });
-      return { settings, auto_start: Boolean(card.querySelector('[data-addon-auto-start]')?.checked) };
+      return { settings };
     }
 
     async function saveAddon(card) {
@@ -1909,11 +1911,11 @@ class RingAPIHandler(BaseHTTPRequestHandler):
             self._send_static("dashboard.html", "text/html; charset=utf-8")
             return
         if path == "/addons":
-            manager = getattr(self.server, "addon_manager", None)
+            manager = getattr(self.server, "addon_host", None)
             if manager is None:
-                detail = getattr(self.server, "addon_manager_error", "")
+                detail = getattr(self.server, "addon_host_error", "")
                 self._send_json(503, {
-                    "error": "Add-on manager is unavailable. Check renderer.log for the startup error.",
+                    "error": "Add-on host is unavailable. Check renderer.log for the startup error.",
                     "detail": detail,
                 })
                 return
@@ -1926,7 +1928,7 @@ class RingAPIHandler(BaseHTTPRequestHandler):
                 self._send_json(200, manager.list_addons(integrations))
             except Exception as error:
                 self._send_json(500, {
-                    "error": f"Could not enumerate add-ons: {type(error).__name__}: {error}"
+                    "error": f"Could not discover add-ons: {type(error).__name__}: {error}"
                 })
             return
         if path == "/v1/source/state":
@@ -2033,10 +2035,10 @@ class RingAPIHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
 
-        addon_manager = getattr(self.server, "addon_manager", None)
+        addon_host = getattr(self.server, "addon_host", None)
         if path == "/v1/addons/register":
-            if addon_manager is None:
-                self._send_json(503, {"error": "Add-on manager is unavailable."})
+            if addon_host is None:
+                self._send_json(503, {"error": "The add-on runtime is unavailable."})
                 return
             try:
                 payload = self._read_json()
@@ -2045,7 +2047,7 @@ class RingAPIHandler(BaseHTTPRequestHandler):
                 addon_id = str(payload.get("addon_id", ""))
                 manifest = payload.get("manifest")
                 token = self.headers.get("X-Rubber-Ring-Addon-Token", "")
-                result = addon_manager.register_runtime(addon_id, token, manifest)
+                result = addon_host.register_runtime(addon_id, token, manifest)
                 runtime = self._runtime_state()
                 if runtime is not None:
                     with runtime.lock:
@@ -2056,8 +2058,8 @@ class RingAPIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/v1/addons/heartbeat":
-            if addon_manager is None:
-                self._send_json(503, {"error": "Add-on manager is unavailable."})
+            if addon_host is None:
+                self._send_json(503, {"error": "The add-on runtime is unavailable."})
                 return
             try:
                 payload = self._read_json()
@@ -2065,7 +2067,7 @@ class RingAPIHandler(BaseHTTPRequestHandler):
                     raise ValueError("Heartbeat body must be an object.")
                 addon_id = str(payload.get("addon_id", ""))
                 token = self.headers.get("X-Rubber-Ring-Addon-Token", "")
-                self._send_json(200, addon_manager.heartbeat(addon_id, token))
+                self._send_json(200, addon_host.heartbeat(addon_id, token))
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError, PermissionError, OSError) as error:
                 self._send_json(403, {"error": str(error)})
             return
@@ -2073,18 +2075,18 @@ class RingAPIHandler(BaseHTTPRequestHandler):
         addon_match = re.fullmatch(r"/addons/([a-z0-9-]+)/(start|stop|config)", path)
         action_match = re.fullmatch(r"/addons/([a-z0-9-]+)/actions/([a-z0-9-]+)", path)
         if addon_match or action_match:
-            if addon_manager is None:
-                self._send_json(503, {"error": "Add-on manager is unavailable."})
+            if addon_host is None:
+                self._send_json(503, {"error": "The add-on runtime is unavailable."})
                 return
             try:
                 payload = self._read_json() if int(self.headers.get("Content-Length", "0") or 0) else {}
                 if addon_match:
                     addon_id, operation = addon_match.groups()
                     if operation == "start":
-                        result = addon_manager.start(addon_id)
+                        result = addon_host.start(addon_id)
                         self._send_json(202, {"started": True, **result})
                     elif operation == "stop":
-                        result = addon_manager.stop(addon_id)
+                        result = addon_host.stop(addon_id)
                         runtime = self._runtime_state()
                         if runtime is not None:
                             with runtime.lock:
@@ -2094,11 +2096,11 @@ class RingAPIHandler(BaseHTTPRequestHandler):
                                     }
                         self._send_json(200, {"stopped": True, **result})
                     else:
-                        config = addon_manager.save_config(addon_id, payload)
+                        config = addon_host.save_config(addon_id, payload)
                         self._send_json(200, {"saved": True, "config": config})
                 else:
                     addon_id, action_id = action_match.groups()
-                    result = addon_manager.run_action(addon_id, action_id)
+                    result = addon_host.run_action(addon_id, action_id)
                     self._send_json(200, result)
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RuntimeError, OSError, TimeoutError, subprocess.TimeoutExpired) as error:
                 self._send_json(400, {"error": str(error)})
@@ -2704,9 +2706,8 @@ class RubberRingFollower:
 
         self.runtime_state = None
         self.runtime_state_error = ""
-        self.addon_manager = None
-        self.addon_manager_error = ""
-        self.addon_auto_start_thread: threading.Thread | None = None
+        self.addon_host = None
+        self.addon_host_error = ""
 
         # Profile/renderer diagnostics must not take down the independent add-on
         # manager. Keep both startup paths isolated so a corrupt profile file
@@ -2735,16 +2736,16 @@ class RubberRingFollower:
             self._write_renderer_log(f"Shared renderer runtime unavailable: {self.runtime_state_error}")
 
         try:
-            if AddonManager is None:
-                raise RuntimeError(f"Add-on manager could not be imported: {ADDON_MANAGER_IMPORT_ERROR!r}")
-            self.addon_manager = AddonManager(
+            if AddonHost is None:
+                raise RuntimeError(f"Add-on runtime could not be imported: {ADDON_HOST_IMPORT_ERROR!r}")
+            self.addon_host = AddonHost(
                 Path(sys.argv[0]).resolve().parent,
                 APP_DATA_DIR / "addons",
                 f"http://{API_HOST}:{API_PORT}",
             )
         except Exception as error:
-            self.addon_manager_error = f"{type(error).__name__}: {error}"
-            self._write_renderer_log(f"Add-on manager unavailable: {self.addon_manager_error}")
+            self.addon_host_error = f"{type(error).__name__}: {error}"
+            self._write_renderer_log(f"Add-on runtime unavailable: {self.addon_host_error}")
 
         self.current_text = DEFAULT_TEXT
         self.current_color = DEFAULT_COLOR
@@ -3147,9 +3148,16 @@ class RubberRingFollower:
         return buttons
 
     def _publish_obs_cursor(self, x: float, y: float) -> None:
+        """Mirror the complete live overlay stack to the transparent OBS source.
+
+        The desktop renderer remains authoritative. Positions below are copied
+        from its animated nodes after their spring simulation has advanced, so
+        OBS renders the same layers rather than inventing a separate cursor dot.
+        """
         runtime = self.runtime_state
         if runtime is None or not runtime.browser_source_active():
             return
+
         # _get_cursor_position returns coordinates relative to the virtual
         # desktop origin. Profiles use Windows' absolute physical coordinates.
         runtime.set_position({
@@ -3158,6 +3166,109 @@ class RubberRingFollower:
             "display": "virtual-desktop",
             "buttons": self._obs_mouse_buttons(),
         })
+
+        def relative_nodes(nodes: list[Any], *, text_key: str | None = None) -> list[dict[str, Any]]:
+            output: list[dict[str, Any]] = []
+            for index, node in enumerate(nodes):
+                item: dict[str, Any] = {
+                    "x": round(float(node.x) - x, 3),
+                    "y": round(float(node.y) - y, 3),
+                }
+                if text_key:
+                    item[text_key] = str(getattr(node, text_key, ""))
+                elif hasattr(node, "character"):
+                    item["character"] = str(node.character)
+                elif hasattr(node, "color"):
+                    item["color"] = str(node.color)
+                output.append(item)
+            return output
+
+        ring_nodes = relative_nodes(self.nodes)
+        horizontal_nodes = relative_nodes(self.horizontal_nodes, text_key="character")
+        pixel_nodes = relative_nodes(self.pixel_nodes)
+
+        visualizer_cells: list[dict[str, Any]] = []
+        config = self.visualizer_config
+        rows = max(1, int(config.get("rows", 12) or 12))
+        base_color = str(config.get("color", "#00FFAA"))
+        accent_color = str(config.get("accent_color", "#37BFFF"))
+        peak_color = str(config.get("peak_color", "#FF4BC8"))
+        for cell in self.visualizer_nodes:
+            if not cell.active:
+                continue
+            ratio = cell.row / max(1, rows - 1)
+            cell_color = peak_color if ratio < 0.25 else accent_color if ratio < 0.58 else base_color
+            visualizer_cells.append({
+                "x": round(float(cell.x) - x, 3),
+                "y": round(float(cell.y) - y, 3),
+                "color": cell_color,
+            })
+
+        chat_messages = _get_active_chat_messages()
+        chat_bubbles: list[dict[str, Any]] = []
+        for bubble, message in zip(self.chat_bubbles, chat_messages):
+            chat_bubbles.append({
+                "x": round(float(bubble.x) - x, 3),
+                "y": round(float(bubble.y) - y, 3),
+                "width": float(bubble.width),
+                "height": float(bubble.height),
+                "username": str(message.get("username", "Viewer")),
+                "message": str(message.get("message", "")),
+                "color": str(message.get("color", "#55B9FF")),
+                "badges": [str(value) for value in message.get("badges", [])[:4]],
+            })
+
+        particles: list[dict[str, Any]] = []
+        for particle in getattr(self.canvas, "_particles", ()):
+            try:
+                rgb = tuple(int(value) for value in particle.shape.color[:3])
+                color = "#%02X%02X%02X" % rgb
+                opacity = float(getattr(particle.shape, "opacity", particle.initial_opacity)) / 255.0
+                particles.append({
+                    "x": round(float(particle.x) - x, 3),
+                    "y": round(float(particle.y) - y, 3),
+                    "radius": float(particle.radius),
+                    "color": color,
+                    "opacity": max(0.0, min(1.0, opacity)),
+                })
+            except (AttributeError, TypeError, ValueError):
+                continue
+
+        toast = copy.deepcopy(self.last_toast_alert) if self.last_toast_alert else None
+        layers = {
+            "ui_scale": float(self.ui_scale),
+            "ring": {
+                "visible": bool(self.visible and self.current_text),
+                "text": str(self.current_text),
+                "color": str(self.current_color),
+                "outline": OUTLINE_COLOR,
+                "outline_offsets": [list(offset) for offset in self._ui_outline_offsets()],
+                "font_size": float(FONT[1]) * float(self.ui_scale),
+                "nodes": ring_nodes,
+            },
+            "horizontal": {
+                **copy.deepcopy(self.horizontal_config),
+                "outline_offsets": [list(offset) for offset in self._ui_outline_offsets()],
+                "nodes": horizontal_nodes,
+            },
+            "pixel_map": {
+                **copy.deepcopy(self.pixel_map_config),
+                "nodes": pixel_nodes,
+            },
+            "visualizer": {
+                **copy.deepcopy(self.visualizer_config),
+                "levels": list(self.visualizer_levels),
+                "visible": bool(self.visualizer_visible),
+                "cells": visualizer_cells,
+            },
+            "chat": {"bubbles": chat_bubbles},
+            "toast": toast,
+            "particles": particles[:180],
+        }
+        try:
+            runtime.set_overlay_layers(layers)
+        except (TypeError, ValueError, OSError) as error:
+            self._write_renderer_log(f"OBS overlay state publish skipped: {error}")
 
     def _start_api_server(self) -> None:
         try:
@@ -3173,8 +3284,8 @@ class RubberRingFollower:
             ) from error
 
         self.http_server.runtime_state = self.runtime_state  # type: ignore[attr-defined]
-        self.http_server.addon_manager = self.addon_manager  # type: ignore[attr-defined]
-        self.http_server.addon_manager_error = self.addon_manager_error  # type: ignore[attr-defined]
+        self.http_server.addon_host = self.addon_host  # type: ignore[attr-defined]
+        self.http_server.addon_host_error = self.addon_host_error  # type: ignore[attr-defined]
         self.http_server.runtime_state_error = self.runtime_state_error  # type: ignore[attr-defined]
 
         self.server_thread = threading.Thread(
@@ -3184,30 +3295,9 @@ class RubberRingFollower:
         )
         self.server_thread.start()
 
-        # Auto-start add-ons only after the single base API is accepting requests.
-        if self.addon_manager is not None:
-            self.addon_auto_start_thread = threading.Thread(
-                target=self._start_auto_addons,
-                name="RubberRingAutoAddons",
-                daemon=True,
-            )
-            self.addon_auto_start_thread.start()
-
         self.browser_open_timer = threading.Timer(0.8, self._open_control_panel)
         self.browser_open_timer.daemon = True
         self.browser_open_timer.start()
-
-    def _start_auto_addons(self) -> None:
-        manager = self.addon_manager
-        if manager is None or self.is_closing:
-            return
-        for result in manager.start_auto_enabled():
-            if result.get("skipped"):
-                continue
-            if not result.get("running"):
-                self._write_renderer_log(
-                    f"Auto-start add-on {result.get('id')} failed: {result.get('last_error', 'unknown error')}"
-                )
 
     def _open_control_panel(self) -> None:
         """Open the local control panel in the user's default browser."""
@@ -4078,8 +4168,6 @@ class RubberRingFollower:
             return
 
         mouse_x, mouse_y = self._get_cursor_position()
-        if obs_source_active:
-            self._publish_obs_cursor(mouse_x, mouse_y)
         self.animation_phase += 0.075
         total_energy = 0.0
 
@@ -4115,6 +4203,8 @@ class RubberRingFollower:
         total_energy += self._step_pixel_map(mouse_x, mouse_y)
         total_energy += self._step_audio_visualizer(mouse_x, mouse_y)
         total_energy += self._step_chat_bubbles(mouse_x, mouse_y)
+        if obs_source_active:
+            self._publish_obs_cursor(mouse_x, mouse_y)
 
         # Draw once after all layers have updated. The OpenGL backend submits
         # retained batches to the GPU; the Tk fallback flushes its idle tasks.
@@ -4136,9 +4226,9 @@ class RubberRingFollower:
         if self.browser_open_timer is not None:
             self.browser_open_timer.cancel()
             self.browser_open_timer = None
-        if self.addon_manager is not None:
+        if self.addon_host is not None:
             try:
-                self.addon_manager.close()
+                self.addon_host.close()
             except Exception as error:
                 self._write_renderer_log(f"Add-on shutdown warning: {error}")
         if self.runtime_state is not None:

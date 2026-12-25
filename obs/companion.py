@@ -66,8 +66,8 @@ ADDON_MANIFEST = {
     ],
     "actions": [{
         "id": "add-source",
-        "label": "Add / update transparent cursor source",
-        "description": "Adds the transparent Rubber Ring Browser Source to the active OBS scene.",
+        "label": "Add / update full Rubber Ring overlay",
+        "description": "Adds or refreshes the complete per-pixel-alpha Rubber Ring effect in the active OBS scene: animated ring, horizontal text, pixel map, visualizer, chat, particles and notifications.",
         "args": ["--add-source"],
     }],
 }
@@ -249,7 +249,10 @@ def add_browser_source(cfg: dict) -> str:
 
         source_name = "Rubber Ring Cursor"
         source_settings = {
-            "url": str(cfg.get("api_url", "http://127.0.0.1:8765")).rstrip("/") + "/obs/",
+            # Bump this value whenever the Browser Source frontend changes so
+            # an existing OBS input reloads the full-alpha renderer instead of
+            # continuing to use a cached cursor-only page.
+            "url": str(cfg.get("api_url", "http://127.0.0.1:8765")).rstrip("/") + "/obs/?rr=full-alpha-v3",
             "width": width,
             "height": height,
             "fps": 60,
@@ -336,7 +339,7 @@ def add_browser_source(cfg: dict) -> str:
         LOG.info("Added/updated '%s' in active OBS scene '%s'.", source_name, scene_name)
         return (
             f"Added or updated '{source_name}' in OBS scene '{scene_name}' "
-            f"({width}×{height}). Browser Source is transparent; no color key needed."
+            f"({width}×{height}). Full Rubber Ring layers are rendered with per-pixel alpha; no color key or window capture is needed."
         )
     finally:
         try:
@@ -458,7 +461,7 @@ def main() -> None:
     except RuntimeError as exc:
         LOG.error("%s", exc)
         raise SystemExit(2) from exc
-    register_addon(ADDON_MANIFEST, api_url=cfg["api_url"], addon_id="obs-companion")
+    register_addon(ADDON_MANIFEST, api_url=cfg["api_url"])
     if args.add_source:
         try:
             message = add_browser_source(cfg)

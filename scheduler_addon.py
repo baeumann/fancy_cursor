@@ -71,7 +71,7 @@ def run(api_url: str, config: dict) -> int:
         return 2
 
     LOG.info("Connected to Rubber Ring API at %s.", api_url)
-    register_addon(ADDON_MANIFEST, api_url=api_url, addon_id="scheduler")
+    register_addon(ADDON_MANIFEST, api_url=api_url)
 
     while not STOP.is_set():
         try:

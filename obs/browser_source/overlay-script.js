@@ -1,215 +1,422 @@
 (() => {
   'use strict';
-  const gpuCanvas = document.getElementById('overlay');
-  const fallbackCanvas = document.getElementById('overlayFallback');
-  const toast = document.getElementById('toast');
-  const status = document.getElementById('status');
-  const API = location.origin + '/v1';
-  const particles = [], trails = [], pulses = [];
-  let gl = null, ctx = null, program = null, gpuActive = false, vao = null, uniforms = {};
-  let state = null, pollBusy = false, lastFrame = 0, lastHeartbeat = 0;
-  let x = 0, y = 0, targetX = 0, targetY = 0, initialized = false;
-  let lastButtons = new Set(), lastTrailAt = 0, fpsFrames = 0, fpsStart = performance.now(), fps = 0;
-  let activeToastId = '', particleLastAt = 0;
-  let audioContext = null;
-  const soundedEvents = new Set();
-  let canvas = gpuCanvas;
 
-  function compileShader(type, source) {
-    const shader = gl.createShader(type);
-    gl.shaderSource(shader, source); gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-      const message = gl.getShaderInfoLog(shader); gl.deleteShader(shader); throw new Error(message || 'Shader compile failed');
+  // OBS Browser Source is a genuine alpha surface. Every frame begins with a
+  // clear to transparent pixels; there is no colour key and no desktop capture.
+  const canvas = document.getElementById('overlay');
+  const status = document.getElementById('status');
+  const ctx = canvas.getContext('2d', { alpha: true, desynchronized: true });
+  const API = `${location.origin}/v1`;
+  const particles = [];
+  const clickRipples = [];
+  const playedEvents = new Set();
+  let state = null;
+  let pollBusy = false;
+  let cursor = { x: 0, y: 0, tx: 0, ty: 0, ready: false };
+  let previousButtons = new Set();
+  let lastFrame = 0;
+  let lastHeartbeat = 0;
+  let fpsFrames = 0;
+  let fpsStarted = performance.now();
+  let fps = 0;
+  let audioContext = null;
+
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+  const colorOr = (value, fallback = '#00FFAA') => /^#[0-9a-f]{3}([0-9a-f]{3})?$/i.test(String(value || '')) ? value : fallback;
+
+  function resize() {
+    const dpr = clamp(window.devicePixelRatio || 1, 1, 2);
+    const width = Math.max(1, Math.round(window.innerWidth * dpr));
+    const height = Math.max(1, Math.round(window.innerHeight * dpr));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
     }
-    return shader;
   }
-  function initGPU() {
-    gl = gpuCanvas.getContext('webgl2', {alpha:true, antialias:true, premultipliedAlpha:false, preserveDrawingBuffer:false, powerPreference:'high-performance'});
-    if (!gl) return false;
-    const vs = `#version 300 es
-      precision highp float;
-      const vec2 P[3] = vec2[3](vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0));
-      void main(){ gl_Position=vec4(P[gl_VertexID],0.0,1.0); }
-    `;
-    const fs = `#version 300 es
-      precision highp float;
-      out vec4 outColor;
-      uniform vec2 uCursor;
-      uniform float uRadius;
-      uniform float uThickness;
-      uniform float uScale;
-      uniform vec3 uColor;
-      uniform float uRingEnabled;
-      uniform float uParticlesEnabled;
-      uniform vec2 uTrailPos[24];
-      uniform float uTrailLife[24];
-      uniform vec2 uClickPos[4];
-      uniform float uClickAge[4];
-      void main(){
-        vec2 p=gl_FragCoord.xy;
-        float d=distance(p,uCursor);
-        float alpha=0.0;
-        if(uRingEnabled>0.5){
-          float edge=abs(d-uRadius);
-          float core=1.0-smoothstep(uThickness*0.42,uThickness*0.62+1.2,edge);
-          float glow=exp(-edge/(7.5*uScale))*0.24;
-          float center=1.0-smoothstep(1.2*uScale,3.2*uScale,d);
-          alpha=max(alpha,max(core,glow));
-          alpha=max(alpha,center*0.95);
-        }
-        if(uParticlesEnabled>0.5){
-          for(int i=0;i<24;i++){
-            float life=uTrailLife[i];
-            if(life>0.001){
-              float td=distance(p,uTrailPos[i]);
-              float bead=1.0-smoothstep(0.65*uScale,1.8*uScale,td);
-              float halo=exp(-td/(5.0*uScale))*0.18;
-              alpha=max(alpha,(bead*0.75+halo)*life);
-            }
-          }
-        }
-        for(int i=0;i<4;i++){
-          float age=uClickAge[i];
-          if(age>=0.0 && age<1.0){
-            float rippleRadius=uRadius+age*54.0*uScale;
-            float ripple=exp(-abs(distance(p,uClickPos[i])-rippleRadius)/(2.0*uScale));
-            alpha=max(alpha,ripple*(1.0-age)*0.85);
-          }
-        }
-        outColor=vec4(uColor,clamp(alpha,0.0,1.0));
+  addEventListener('resize', resize);
+  resize();
+
+  function post(path, payload) {
+    fetch(`${API}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  async function poll() {
+    if (pollBusy) return;
+    pollBusy = true;
+    try {
+      const response = await fetch(`${API}/source/state`, { cache: 'no-store' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      state = await response.json();
+      status.textContent = 'Rubber Ring · transparent alpha renderer';
+    } catch (error) {
+      status.textContent = 'Rubber Ring disconnected';
+    } finally {
+      pollBusy = false;
+    }
+  }
+
+  async function pollLoop() {
+    await poll();
+    setTimeout(pollLoop, 40);
+  }
+  pollLoop();
+
+  function mapCursor() {
+    if (!state) return;
+    const position = state.position || {};
+    const profile = state.profile || {};
+    const monitor = profile.monitor || { x: 0, y: 0, width: 1920, height: 1080 };
+    const output = profile.output || { width: canvas.width, height: canvas.height };
+    const outWidth = Math.max(1, Number(output.width) || canvas.width);
+    const outHeight = Math.max(1, Number(output.height) || canvas.height);
+    const monitorWidth = Math.max(1, Number(monitor.width) || 1);
+    const monitorHeight = Math.max(1, Number(monitor.height) || 1);
+    const sx = canvas.width / outWidth;
+    const sy = canvas.height / outHeight;
+    cursor.tx = ((Number(position.x || 0) - Number(monitor.x || 0)) / monitorWidth) * outWidth * sx
+      + Number(profile.cursor_offset_x || 0) * sx;
+    cursor.ty = ((Number(position.y || 0) - Number(monitor.y || 0)) / monitorHeight) * outHeight * sy
+      + Number(profile.cursor_offset_y || 0) * sy;
+    if (!cursor.ready) {
+      cursor.x = cursor.tx;
+      cursor.y = cursor.ty;
+      cursor.ready = true;
+    }
+    const buttons = new Set(Array.isArray(position.buttons) ? position.buttons : []);
+    for (const button of buttons) {
+      if (!previousButtons.has(button)) {
+        clickRipples.unshift({ start: performance.now(), x: cursor.tx, y: cursor.ty });
+        if (clickRipples.length > 5) clickRipples.pop();
       }
-    `;
-    const vertex = compileShader(gl.VERTEX_SHADER, vs), fragment = compileShader(gl.FRAGMENT_SHADER, fs);
-    program = gl.createProgram(); gl.attachShader(program, vertex); gl.attachShader(program, fragment); gl.linkProgram(program);
-    gl.deleteShader(vertex); gl.deleteShader(fragment);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) || 'Shader link failed');
-    uniforms = {
-      cursor:gl.getUniformLocation(program,'uCursor'), radius:gl.getUniformLocation(program,'uRadius'),
-      thickness:gl.getUniformLocation(program,'uThickness'), scale:gl.getUniformLocation(program,'uScale'),
-      color:gl.getUniformLocation(program,'uColor'), ring:gl.getUniformLocation(program,'uRingEnabled'),
-      particles:gl.getUniformLocation(program,'uParticlesEnabled'), trailPos:gl.getUniformLocation(program,'uTrailPos[0]'),
-      trailLife:gl.getUniformLocation(program,'uTrailLife[0]'), clickPos:gl.getUniformLocation(program,'uClickPos[0]'),
-      clickAge:gl.getUniformLocation(program,'uClickAge[0]')
-    };
-    vao=gl.createVertexArray(); gl.bindVertexArray(vao);
-    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
-    gpuActive=true; fallbackCanvas.style.display='none'; gpuCanvas.style.display='block'; canvas=gpuCanvas;
-    return true;
+    }
+    previousButtons = buttons;
   }
-  try { initGPU(); } catch(e) { gpuActive=false; gl=null; status.textContent='GPU shader unavailable — using Canvas fallback'; }
-  if (!gpuActive) {
-    gpuCanvas.style.display='none'; fallbackCanvas.style.display='block'; canvas=fallbackCanvas;
-    ctx=canvas.getContext('2d',{alpha:true,desynchronized:true});
+
+  function drawOutlinedText(text, x, y, font, fill, outline = '#000000', offsets = [], scaleX = 1, scaleY = 1) {
+    if (!text) return;
+    ctx.font = font;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    // Match the desktop overlay's eight dark glyph copies instead of using a
+    // rough text stroke, so the OBS version keeps the same outline geometry.
+    ctx.fillStyle = outline;
+    if (Array.isArray(offsets) && offsets.length) {
+      for (const offset of offsets) {
+        if (!Array.isArray(offset) || offset.length < 2) continue;
+        ctx.fillText(text, x + Number(offset[0] || 0) * scaleX, y + Number(offset[1] || 0) * scaleY);
+      }
+    } else {
+      ctx.lineJoin = 'round';
+      const fontPixels = Number((font.match(/([0-9.]+)px/) || [])[1]) || 12;
+      ctx.lineWidth = Math.max(1.2, fontPixels * .18);
+      ctx.strokeStyle = outline;
+      ctx.strokeText(text, x, y);
+    }
+    ctx.fillStyle = fill;
+    ctx.fillText(text, x, y);
   }
-  function resize(){
-    const dpr=Math.max(1,Math.min(2,window.devicePixelRatio||1));
-    const w=Math.max(1,Math.round(innerWidth*dpr)),h=Math.max(1,Math.round(innerHeight*dpr));
-    for(const c of [gpuCanvas,fallbackCanvas]) if(c.width!==w||c.height!==h){c.width=w;c.height=h;}
-    if(gpuActive) gl.viewport(0,0,gpuCanvas.width,gpuCanvas.height);
-  }
-  addEventListener('resize',resize);resize();
-  function post(path,body){return fetch(API+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),keepalive:true}).catch(()=>{});}
-  async function poll(){
-    if(pollBusy)return;pollBusy=true;
-    try{const response=await fetch(API+'/source/state',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);state=await response.json();status.textContent=gpuActive?'Rubber Ring · GPU renderer':'Rubber Ring · Canvas fallback';}
-    catch(e){status.textContent='Rubber Ring disconnected';}
-    finally{pollBusy=false;}
-  }
-  async function pollLoop(){await poll();setTimeout(pollLoop,16);}pollLoop();
-  function mapCursor(){
-    if(!state)return;
-    const p=state.position||{},profile=state.profile||{},m=profile.monitor||{x:0,y:0,width:1920,height:1080},out=profile.output||{width:innerWidth,height:innerHeight};
-    const mw=Math.max(1,Number(m.width)||1),mh=Math.max(1,Number(m.height)||1);
-    targetX=((Number(p.x||0)-Number(m.x||0))/mw)*Number(out.width||innerWidth)*(canvas.width/Math.max(1,Number(out.width||innerWidth)))+Number(profile.cursor_offset_x||0)*(canvas.width/Math.max(1,Number(out.width||innerWidth)));
-    targetY=((Number(p.y||0)-Number(m.y||0))/mh)*Number(out.height||innerHeight)*(canvas.height/Math.max(1,Number(out.height||innerHeight)))+Number(profile.cursor_offset_y||0)*(canvas.height/Math.max(1,Number(out.height||innerHeight)));
-    if(!initialized){x=targetX;y=targetY;initialized=true;}
-    const buttons=new Set(p.buttons||[]);
-    for(const b of buttons)if(!lastButtons.has(b)){pulses.unshift({start:performance.now(),x:targetX,y:targetY});if(pulses.length>4)pulses.pop();}
-    lastButtons=buttons;
-  }
-  function playSound(kind){
-    try{
-      const AudioContextCtor=window.AudioContext||window.webkitAudioContext;
-      if(!AudioContextCtor)return;
-      if(!audioContext)audioContext=new AudioContextCtor();
-      if(audioContext.state==='suspended')audioContext.resume().catch(()=>{});
-      const patterns={success:[587.33,783.99],notification:[523.25,659.25],warning:[440,329.63],
-        chime:[659.25,783.99,987.77],soft:[392,523.25]};
-      const notes=patterns[kind]||patterns.notification;
-      const now=audioContext.currentTime;
-      notes.forEach((frequency,index)=>{
-        const start=now+index*.105,osc=audioContext.createOscillator(),gain=audioContext.createGain();
-        osc.type='sine';osc.frequency.setValueAtTime(frequency,start);
-        gain.gain.setValueAtTime(.0001,start);gain.gain.exponentialRampToValueAtTime(.055,start+.025);
-        gain.gain.exponentialRampToValueAtTime(.0001,start+.24);
-        osc.connect(gain);gain.connect(audioContext.destination);osc.start(start);osc.stop(start+.26);
-      });
-    }catch(_e){/* Audio can be blocked by the Browser Source autoplay policy. */}
-  }
-  function colorRGB(hex){
-    let h=String(hex||'#8b5cf6').replace('#','');if(h.length===3)h=h.split('').map(c=>c+c).join('');
-    const n=parseInt(h,16);return Number.isFinite(n)?[(n>>16&255)/255,(n>>8&255)/255,(n&255)/255]:[.545,.36,.965];
-  }
-  function updateTrail(now){
-    if(Math.hypot(targetX-x,targetY-y)>1.5 && now-lastTrailAt>20){trails.unshift({x,y,born:now});lastTrailAt=now;if(trails.length>24)trails.pop();}
-  }
-  function spawnFallbackParticles(now,profile,color,particleEnabled,densityOverride){
-    if(!particleEnabled)return;
-    const density=Math.max(0,Math.min(3,densityOverride));
-    if(density<=0||now-particleLastAt<Math.max(12,35/density))return;particleLastAt=now;
-    for(let i=0;i<Math.ceil(density*2);i++){const a=Math.random()*Math.PI*2,r=Math.random()*7;particles.push({x:x+Math.cos(a)*r,y:y+Math.sin(a)*r,vx:(Math.random()-.5)*.8,vy:(Math.random()-.5)*.8,born:now,life:500+Math.random()*450,size:1+Math.random()*2});}
-    if(particles.length>220)particles.splice(0,particles.length-220);
-  }
-  function renderGPU(now,profile,events,scale,radius,thickness,color,ringEnabled,particleEnabled,density){
-    gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.useProgram(program);gl.bindVertexArray(vao);
-    gl.uniform2f(uniforms.cursor,x,canvas.height-y);gl.uniform1f(uniforms.radius,radius);gl.uniform1f(uniforms.thickness,thickness);
-    gl.uniform1f(uniforms.scale,scale);gl.uniform3fv(uniforms.color,colorRGB(color));gl.uniform1f(uniforms.ring,ringEnabled?1:0);gl.uniform1f(uniforms.particles,particleEnabled?1:0);
-    const trailPos=new Float32Array(48),trailLife=new Float32Array(24);
-    for(let i=0;i<Math.min(24,trails.length,Math.ceil(density*8));i++){const t=trails[i];trailPos[i*2]=t.x;trailPos[i*2+1]=canvas.height-t.y;trailLife[i]=Math.max(0,1-(now-t.born)/850);}
-    gl.uniform2fv(uniforms.trailPos,trailPos);gl.uniform1fv(uniforms.trailLife,trailLife);
-    const clickPos=new Float32Array(8),clickAge=new Float32Array(4);clickAge.fill(-1);
-    for(let i=0;i<Math.min(4,pulses.length);i++){const p=pulses[i];clickPos[i*2]=p.x;clickPos[i*2+1]=canvas.height-p.y;clickAge[i]=(now-p.start)/700;}
-    gl.uniform2fv(uniforms.clickPos,clickPos);gl.uniform1fv(uniforms.clickAge,clickAge);
-    gl.drawArrays(gl.TRIANGLES,0,3);
-  }
-  function renderFallback(now,profile,scale,radius,thickness,color,ringEnabled,particleEnabled,density){
-    ctx.clearRect(0,0,canvas.width,canvas.height);spawnFallbackParticles(now,profile,color,particleEnabled,density);
-    const cssColor=color;ctx.save();
-    if(particleEnabled)for(let i=particles.length-1;i>=0;i--){const p=particles[i],t=(now-p.born)/p.life;if(t>=1){particles.splice(i,1);continue;}p.x+=p.vx;p.y+=p.vy;p.vx*=.985;p.vy*=.985;ctx.fillStyle=cssColor;ctx.globalAlpha=(1-t)*.65;ctx.beginPath();ctx.arc(p.x,p.y,p.size*scale,0,Math.PI*2);ctx.fill();}
-    ctx.globalAlpha=1;
-    if(ringEnabled){ctx.shadowColor=cssColor;ctx.shadowBlur=18*scale;ctx.strokeStyle=cssColor;ctx.lineWidth=thickness;ctx.beginPath();ctx.arc(x,y,radius*(1+Math.sin(now/260)*.035),0,Math.PI*2);ctx.stroke();ctx.shadowBlur=0;ctx.fillStyle=cssColor;ctx.beginPath();ctx.arc(x,y,Math.max(2,2.4*scale),0,Math.PI*2);ctx.fill();}
-    for(let i=pulses.length-1;i>=0;i--){const p=pulses[i],t=(now-p.start)/700;if(t>=1){pulses.splice(i,1);continue;}ctx.globalAlpha=1-t;ctx.strokeStyle=cssColor;ctx.lineWidth=2.5*scale*(1-t);ctx.beginPath();ctx.arc(p.x,p.y,radius+8*scale+t*54*scale,0,Math.PI*2);ctx.stroke();}
+
+  function drawRing(layers, scaleX, scaleY, profileScale) {
+    const ring = layers.ring || {};
+    if (!ring.visible) return;
+    const text = Array.from(String(ring.text || ''));
+    const nodes = Array.isArray(ring.nodes) ? ring.nodes : [];
+    if (!text.length || !nodes.length) return;
+    const color = colorOr(ring.color);
+    const outline = colorOr(ring.outline, '#000000');
+    const fontSize = Math.max(6, Number(ring.font_size || 12) * scaleX * profileScale);
+    const font = `700 ${fontSize}px Consolas, monospace`;
+    const glow = fontSize * 0.8;
+    ctx.save();
+    ctx.shadowColor = color;
+    ctx.shadowBlur = glow;
+    for (let i = 0; i < Math.min(text.length, nodes.length); i++) {
+      const node = nodes[i];
+      const nx = cursor.x + Number(node.x || 0) * scaleX * profileScale;
+      const ny = cursor.y + Number(node.y || 0) * scaleY * profileScale;
+      drawOutlinedText(text[i], nx, ny, font, color, outline, ring.outline_offsets, scaleX * profileScale, scaleY * profileScale);
+    }
     ctx.restore();
   }
-  function draw(now){
-    mapCursor();
-    const profile=(state&&state.profile)||{},events=(state&&state.events&&state.events.active)||[];
-    const fpsTarget=profile.quality==='battery'?30:profile.quality==='smooth'?120:profile.quality==='unlimited'?240:Number(profile.target_fps||60);
-    const interval=1000/Math.max(15,Math.min(240,fpsTarget));
-    if(now-lastFrame<interval*.8){requestAnimationFrame(draw);return;}
-    lastFrame=now;
-    const ease=(profile.quality==='smooth'||profile.quality==='unlimited')?0.34:0.24;
-    x+=(targetX-x)*ease;y+=(targetY-y)*ease;updateTrail(now);
-    const scale=Math.max(.25,Math.min(4,Number(profile.scale||1))),radius=Math.max(4,Number(profile.ring_radius||24))*scale,thickness=Math.max(1,Number(profile.ring_thickness||3))*scale;
-    const activeColor=events.find(e=>e.color)?.color||profile.ring_color||'#8b5cf6';
-    const ringEnabled=profile.show_ring!==false||events.some(e=>e.layers&&e.layers.ring);
-    const eventParticles=events.some(e=>e.layers&&e.layers.particles);
-    const density=Math.max(0,Math.min(3,Number(profile.particle_density??1)));
-    const particleEnabled=(profile.show_particles!==false&&density>0)||eventParticles;
-    const renderDensity=eventParticles?Math.max(1,density):density;
-    if(gpuActive)renderGPU(now,profile,events,scale,radius,thickness,activeColor,ringEnabled,particleEnabled,renderDensity);
-    else renderFallback(now,profile,scale,radius,thickness,activeColor,ringEnabled,particleEnabled,renderDensity);
-    for(const event of events){
-      if(event.sound&&!soundedEvents.has(event.event_id)){playSound(event.sound);soundedEvents.add(event.event_id);}
+
+  function drawHorizontal(layers, scaleX, scaleY, profileScale) {
+    const layer = layers.horizontal || {};
+    if (!layer.visible) return;
+    const nodes = Array.isArray(layer.nodes) ? layer.nodes : [];
+    const color = colorOr(layer.color, '#FFFFFF');
+    const fontSize = 14 * Number(layers.ui_scale || 1) * scaleX * profileScale;
+    const font = `700 ${Math.max(7, fontSize)}px Consolas, monospace`;
+    ctx.save();
+    for (const node of nodes) {
+      drawOutlinedText(
+        String(node.character || ''),
+        cursor.x + Number(node.x || 0) * scaleX * profileScale,
+        cursor.y + Number(node.y || 0) * scaleY * profileScale,
+        font, color, '#000000', layer.outline_offsets, scaleX * profileScale, scaleY * profileScale,
+      );
     }
-    if(soundedEvents.size>64){const first=soundedEvents.values().next().value;soundedEvents.delete(first);}
-    const toastEvent=events.find(e=>e.layers&&e.layers.toast);
-    if(toastEvent){if(activeToastId!==toastEvent.event_id){activeToastId=toastEvent.event_id;toast.textContent=toastEvent.text||toastEvent.name;toast.classList.add('visible');}}
-    else if(activeToastId){activeToastId='';toast.classList.remove('visible');}
-    fpsFrames++;if(now-fpsStart>=1000){fps=fpsFrames*1000/(now-fpsStart);fpsFrames=0;fpsStart=now;}
-    if(now-lastHeartbeat>5000){lastHeartbeat=now;post('/diagnostics',{fps:Number(fps.toFixed(1)),browser_source:gpuActive?'connected-gpu':'connected-canvas'});}
-    requestAnimationFrame(draw);
+    ctx.restore();
   }
-  post('/diagnostics',{browser_source:gpuActive?'connected-gpu':'connected-canvas'});
+
+  function drawPixelMap(layers, scaleX, scaleY, profileScale) {
+    const layer = layers.pixel_map || {};
+    if (!layer.visible) return;
+    const nodes = Array.isArray(layer.nodes) ? layer.nodes : [];
+    const size = Math.max(2, Number(layer.pixel_size || 7) * Number(layers.ui_scale || 1) * scaleX * profileScale);
+    ctx.save();
+    for (const node of nodes) {
+      const px = cursor.x + Number(node.x || 0) * scaleX * profileScale;
+      const py = cursor.y + Number(node.y || 0) * scaleY * profileScale;
+      ctx.fillStyle = colorOr(node.color);
+      ctx.fillRect(Math.round(px - size / 2), Math.round(py - size / 2), Math.ceil(size), Math.ceil(size));
+      ctx.strokeStyle = 'rgba(0,0,0,.62)';
+      ctx.lineWidth = Math.max(0.5, size * 0.08);
+      ctx.strokeRect(Math.round(px - size / 2), Math.round(py - size / 2), Math.ceil(size), Math.ceil(size));
+    }
+    ctx.restore();
+  }
+
+  function drawVisualizer(layers, scaleX, scaleY, profileScale) {
+    const layer = layers.visualizer || {};
+    if (!layer.visible) return;
+    const cells = Array.isArray(layer.cells) ? layer.cells : [];
+    const size = Math.max(2, Number(layer.pixel_size || 5) * Number(layers.ui_scale || 1) * scaleX * profileScale);
+    ctx.save();
+    for (const cell of cells) {
+      const px = cursor.x + Number(cell.x || 0) * scaleX * profileScale;
+      const py = cursor.y + Number(cell.y || 0) * scaleY * profileScale;
+      ctx.fillStyle = colorOr(cell.color);
+      ctx.fillRect(Math.round(px), Math.round(py), Math.ceil(size), Math.ceil(size));
+    }
+    ctx.restore();
+  }
+
+  function roundedRect(x, y, width, height, radius) {
+    const r = Math.min(radius, width / 2, height / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + width, y, x + width, y + height, r);
+    ctx.arcTo(x + width, y + height, x, y + height, r);
+    ctx.arcTo(x, y + height, x, y, r);
+    ctx.arcTo(x, y, x + width, y, r);
+    ctx.closePath();
+  }
+
+  function drawChat(layers, scaleX, scaleY, profileScale) {
+    const chat = layers.chat || {};
+    const bubbles = Array.isArray(chat.bubbles) ? chat.bubbles : [];
+    if (!bubbles.length) return;
+    ctx.save();
+    for (const bubble of bubbles.slice(0, 7)) {
+      const x = cursor.x + Number(bubble.x || 0) * scaleX * profileScale;
+      const y = cursor.y + Number(bubble.y || 0) * scaleY * profileScale;
+      const width = Number(bubble.width || 340) * scaleX * profileScale;
+      const height = Number(bubble.height || 54) * scaleY * profileScale;
+      const accent = colorOr(bubble.color, '#55B9FF');
+      roundedRect(x, y, width, height, 7 * scaleX);
+      ctx.fillStyle = 'rgba(23,20,33,.94)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(130,100,160,.8)';
+      ctx.lineWidth = Math.max(1, scaleX);
+      ctx.stroke();
+      ctx.fillStyle = accent;
+      ctx.fillRect(x + 5 * scaleX, y + 5 * scaleY, 4 * scaleX, Math.max(10, height - 10 * scaleY));
+      const fontSize = Math.max(8, 9 * scaleX * profileScale);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.font = `700 ${fontSize}px Segoe UI, sans-serif`;
+      ctx.fillStyle = accent;
+      ctx.fillText(String(bubble.username || 'Viewer').slice(0, 32), x + 16 * scaleX, y + 8 * scaleY, width * .58);
+      ctx.textAlign = 'right';
+      ctx.font = `700 ${Math.max(7, 7 * scaleX * profileScale)}px Segoe UI, sans-serif`;
+      ctx.fillStyle = '#B8AFCB';
+      ctx.fillText((bubble.badges || []).join('  '), x + width - 12 * scaleX, y + 8 * scaleY, width * .36);
+      ctx.textAlign = 'left';
+      ctx.font = `${fontSize}px Segoe UI, sans-serif`;
+      ctx.fillStyle = '#F2EFF8';
+      const message = String(bubble.message || '');
+      const maxWidth = width - 30 * scaleX;
+      const words = message.split(/\s+/);
+      let line = '';
+      let lineIndex = 0;
+      for (const word of words) {
+        const candidate = line ? `${line} ${word}` : word;
+        if (ctx.measureText(candidate).width > maxWidth && line) {
+          ctx.fillText(line, x + 16 * scaleX, y + (25 + lineIndex * 12) * scaleY, maxWidth);
+          line = word;
+          lineIndex++;
+          if (lineIndex >= 3) break;
+        } else line = candidate;
+      }
+      if (line && lineIndex < 3) ctx.fillText(line, x + 16 * scaleX, y + (25 + lineIndex * 12) * scaleY, maxWidth);
+    }
+    ctx.restore();
+  }
+
+  function drawToast(layers, profileScale, scaleX, scaleY) {
+    const toast = layers.toast;
+    if (!toast) return;
+    const title = String(toast.title || toast.text || 'Reminder');
+    const timeText = String(toast.time || '');
+    const uiScale = clamp(Number(layers.ui_scale || 1), .75, 2);
+    const unitX = uiScale * profileScale * scaleX;
+    const unitY = uiScale * profileScale * scaleY;
+    const width = Math.min(390 * unitX, Math.max(280 * unitX, canvas.width - 40 * unitX));
+    const height = 112 * unitY;
+    const x = Math.max(20 * unitX, canvas.width - width - 28 * unitX);
+    const y = 28 * unitY;
+    ctx.save();
+    ctx.fillStyle = '#101820';
+    ctx.fillRect(x, y, width, height);
+    ctx.strokeStyle = '#00FFAA';
+    ctx.lineWidth = Math.max(1, 2 * unitX);
+    ctx.strokeRect(x, y, width, height);
+    ctx.fillStyle = '#00FFAA';
+    ctx.fillRect(x + 2 * unitX, y + 2 * unitY, 5 * unitX, height - 4 * unitY);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#00FFAA';
+    ctx.font = `700 ${Math.max(8, 9 * unitX)}px Segoe UI, sans-serif`;
+    ctx.fillText(`REMINDER  ·  ${timeText}`, x + 22 * unitX, y + 22 * unitY, width - 44 * unitX);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = `700 ${Math.max(12, 17 * unitX)}px Segoe UI, sans-serif`;
+    ctx.fillText(title, x + 22 * unitX, y + 66 * unitY, width - 44 * unitX);
+    ctx.restore();
+  }
+
+  function playSound(kind) {
+    try {
+      const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextCtor) return;
+      if (!audioContext) audioContext = new AudioContextCtor();
+      if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
+      const patterns = { success: [587.33, 783.99], notification: [523.25, 659.25], warning: [440, 329.63], chime: [659.25, 783.99, 987.77], soft: [392, 523.25] };
+      const notes = patterns[kind] || patterns.notification;
+      const now = audioContext.currentTime;
+      notes.forEach((frequency, index) => {
+        const start = now + index * .105;
+        const oscillator = audioContext.createOscillator();
+        const gain = audioContext.createGain();
+        oscillator.type = 'sine';
+        oscillator.frequency.setValueAtTime(frequency, start);
+        gain.gain.setValueAtTime(.0001, start);
+        gain.gain.exponentialRampToValueAtTime(.05, start + .025);
+        gain.gain.exponentialRampToValueAtTime(.0001, start + .24);
+        oscillator.connect(gain); gain.connect(audioContext.destination);
+        oscillator.start(start); oscillator.stop(start + .26);
+      });
+    } catch (_) { /* OBS may block source audio until interaction. */ }
+  }
+
+  function drawParticles(layers, scaleX, scaleY, profileScale, now) {
+    const incoming = Array.isArray(layers.particles) ? layers.particles : [];
+    for (const particle of incoming) {
+      const px = cursor.x + Number(particle.x || 0) * scaleX * profileScale;
+      const py = cursor.y + Number(particle.y || 0) * scaleY * profileScale;
+      ctx.globalAlpha = clamp(Number(particle.opacity ?? .6), 0, 1);
+      ctx.fillStyle = colorOr(particle.color);
+      ctx.beginPath();
+      ctx.arc(px, py, Math.max(.5, Number(particle.radius || 1.2) * scaleX * profileScale), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    for (let index = clickRipples.length - 1; index >= 0; index--) {
+      const ripple = clickRipples[index];
+      const age = (now - ripple.start) / 650;
+      if (age >= 1) { clickRipples.splice(index, 1); continue; }
+      const scale = Number(profileScale || 1);
+      const base = 40 * scale * ((Number((state.profile || {}).scale) || 1));
+      ctx.globalAlpha = 1 - age;
+      ctx.strokeStyle = colorOr((layers.ring || {}).color);
+      ctx.lineWidth = Math.max(1, 2.5 * (1 - age));
+      ctx.beginPath();
+      ctx.arc(ripple.x, ripple.y, base + age * 45 * scale, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawEvents(events, profile, now) {
+    for (const event of events) {
+      if (event.sound && !playedEvents.has(event.event_id)) {
+        playSound(event.sound);
+        playedEvents.add(event.event_id);
+      }
+      const layers = event.layers || {};
+      if (layers.ring) {
+        const color = colorOr(event.color || profile.ring_color);
+        const radius = Math.max(5, Number(profile.ring_radius || 24) * Number(profile.scale || 1));
+        const pulse = 1 + .045 * Math.sin(now / 90);
+        ctx.save();
+        ctx.shadowColor = color; ctx.shadowBlur = 20;
+        ctx.strokeStyle = color; ctx.lineWidth = Math.max(2, Number(profile.ring_thickness || 3));
+        ctx.beginPath(); ctx.arc(cursor.x, cursor.y, radius * pulse, 0, Math.PI * 2); ctx.stroke();
+        ctx.restore();
+      }
+      if (layers.particles) {
+        const color = colorOr(event.color || profile.ring_color);
+        ctx.save(); ctx.globalAlpha = .5; ctx.fillStyle = color;
+        for (let i = 0; i < 10; i++) {
+          const angle = now / 500 + i * Math.PI / 5;
+          const radius = 30 + 7 * Math.sin(now / 120 + i);
+          ctx.beginPath(); ctx.arc(cursor.x + Math.cos(angle) * radius, cursor.y + Math.sin(angle) * radius, 1.5, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+    while (playedEvents.size > 80) playedEvents.delete(playedEvents.values().next().value);
+  }
+
+  function draw(now) {
+    requestAnimationFrame(draw);
+    if (!state) return;
+    const profile = state.profile || {};
+    const output = profile.output || { width: canvas.width, height: canvas.height };
+    const scaleX = canvas.width / Math.max(1, Number(output.width) || canvas.width);
+    const scaleY = canvas.height / Math.max(1, Number(output.height) || canvas.height);
+    const quality = profile.quality || 'balanced';
+    const fpsTarget = quality === 'battery' ? 30 : quality === 'smooth' ? 120 : quality === 'unlimited' ? 240 : Number(profile.target_fps || 60);
+    const frameInterval = 1000 / clamp(fpsTarget, 15, 240);
+    if (now - lastFrame < frameInterval * .8) return;
+    lastFrame = now;
+    mapCursor();
+    const smoothing = quality === 'smooth' || quality === 'unlimited' ? .34 : .24;
+    cursor.x += (cursor.tx - cursor.x) * smoothing;
+    cursor.y += (cursor.ty - cursor.y) * smoothing;
+
+    // Critical: clear alpha to zero instead of painting a keyed background.
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.save();
+    const profileScale = clamp(Number(profile.scale || 1), .25, 4);
+    const layers = state.overlay_layers || {};
+    drawParticles(layers, scaleX, scaleY, profileScale, now);
+    drawRing(layers, scaleX, scaleY, profileScale);
+    drawHorizontal(layers, scaleX, scaleY, profileScale);
+    drawPixelMap(layers, scaleX, scaleY, profileScale);
+    drawVisualizer(layers, scaleX, scaleY, profileScale);
+    drawChat(layers, scaleX, scaleY, profileScale);
+    drawEvents(state.events?.active || [], profile, now);
+    drawToast(layers, profileScale, scaleX, scaleY);
+    ctx.restore();
+
+    fpsFrames++;
+    if (now - fpsStarted >= 1000) {
+      fps = fpsFrames * 1000 / (now - fpsStarted);
+      fpsFrames = 0; fpsStarted = now;
+    }
+    if (now - lastHeartbeat > 5000) {
+      lastHeartbeat = now;
+      post('/diagnostics', { fps: Number(fps.toFixed(1)), browser_source: 'connected-canvas-alpha' });
+    }
+  }
+
+  post('/diagnostics', { browser_source: 'connected-canvas-alpha' });
   requestAnimationFrame(draw);
 })();

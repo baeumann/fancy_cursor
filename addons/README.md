@@ -1,105 +1,103 @@
-# Add-on UI contribution interface
+# Drop-in add-ons
 
-Rubber Ring add-ons are independent processes. The base app owns the only HTTP server and the only browser control panel. An add-on contributes its controls **when it connects**; it does not host a settings page and does not need a hand-maintained settings section in `addons/manifest.json`.
+Rubber Ring does not contain a catalogue of known add-ons. It discovers files in the `addons/` directory next to the main executable.
 
-## 1. Launcher catalogue vs. runtime UI
+## Folder layout
 
-`addons/manifest.json` is only the launcher catalogue. It tells the base app how to find an add-on executable or source file, whether it should auto-start, and whether it needs the standard `--api-url`, `--config` and `--log-file` arguments. It does not describe the add-on's settings UI.
+Use one subfolder per add-on. The folder name becomes its ID. Put the executable and any private DLLs beside it:
 
-Each add-on declares its own controls in its source code and registers them with the base app after startup. For example:
+```text
+RubberRingFollower.exe
+addons/
+  obs-companion/
+    RubberRingOBSCompanion.exe
+    obsws_python.dll        # example dependency; not launched by itself
+  scheduler/
+    RubberRingScheduler.exe
+  my-addon/
+    MyAddon.exe
+    helper.dll
+```
+
+A `.exe` (Windows) or executable `.bin` (macOS/Linux) is shown as a discovered add-on file with a generic Start button. `.dll`, `.so`, and `.dylib` files in the same folder are shown as part of that add-on package and are available as normal native dependencies when the executable starts. A native-only library needs a small executable host or a defined native plug-in ABI; Rubber Ring will not blindly load arbitrary DLLs into the base process. There is no built-in list of OBS, Twitch, Scheduler or other plug-ins.
+
+## Runtime registration
+
+The base app discovers and starts a selected executable and injects these environment variables:
+
+- `RUBBER_RING_BASE_URL`
+- `RUBBER_RING_ADDON_ID`
+- `RUBBER_RING_ADDON_CONFIG`
+- `RUBBER_RING_ADDON_REGISTRATION_TOKEN`
+- `RUBBER_RING_ADDON_REGISTER_URL`
+
+The add-on declares its own controls in its source code and registers them after connecting:
 
 ```python
 from rubber_ring.addon_sdk import register_addon
 
 ADDON_MANIFEST = {
     "name": "Example Add-on",
-    "description": "Connects an external service to Rubber Ring.",
+    "description": "My integration settings live in the Rubber Ring panel.",
     "settings": [
-        {"key": "host", "label": "Service host", "type": "text", "default": "127.0.0.1"},
-        {"key": "port", "label": "Port", "type": "number", "default": 9000, "min": 1, "max": 65535, "step": 1},
-        {"key": "token", "label": "Access token", "type": "password", "default": "", "secret": True},
-        {"key": "enabled", "label": "Enable notifications", "type": "checkbox", "default": True},
-        {"key": "quality", "label": "Quality", "type": "select", "default": "balanced", "options": [
-            {"value": "balanced", "label": "Balanced"},
-            {"value": "smooth", "label": "Smooth"}
-        ]}
+        {"key": "host", "label": "Host", "type": "text", "default": "127.0.0.1"},
+        {"key": "port", "label": "Port", "type": "number", "default": 4455, "min": 1, "max": 65535},
+        {"key": "password", "label": "Password", "type": "password", "default": "", "secret": True},
+        {"key": "enabled", "label": "Enable", "type": "checkbox", "default": True},
     ],
     "actions": [
         {"id": "test-connection", "label": "Test connection", "args": ["--test-connection"]}
-    ]
+    ],
 }
 
-# Call this once the add-on starts. The manager injects the registration token.
+# The base app injects the add-on ID and one-process registration token.
 register_addon(ADDON_MANIFEST)
 ```
 
-The base UI automatically renders its contributed settings and actions. After its first successful registration, the schema is cached locally so the controls remain visible if the add-on is stopped or Rubber Ring is restarted.
+The base app knows only the generic schema types; it does not know which integration is registering or what its fields mean. The contributed controls appear immediately after this registration succeeds. The base app knows only the generic control schema; the add-on defines its own name, descriptions, fields and actions. The SDK sends an authenticated heartbeat every four seconds. If the process exits, its file is removed, or heartbeats stop for 12 seconds, its contributed controls disappear. The file row remains while the executable is present so the user can start it again. Settings stay on disk; password-like values are redacted from responses.
 
-## 2. Supported controls
+## Supported settings
 
-| Type | Control | Optional properties |
+| Type | Browser control | Properties |
 |---|---|---|
-| `text` | Text input | `max_length`, `wide`, `placeholder` |
-| `password` | Password input | `secret: true` hides the saved value and preserves it when left blank |
-| `number` | Number input | `min`, `max`, `step` |
+| `text` | Text input | `default`, `max_length`, `wide`, `placeholder` |
+| `password` | Password input | `default`, `secret: true` |
+| `number` | Number input | `default`, `min`, `max`, `step` |
 | `checkbox` | Checkbox | `default` |
 | `select` | Dropdown | `options: [{"value":"...", "label":"..."}]` |
-| `json` | Large JSON editor | Validated JSON object, up to 16 KiB |
+| `json` | JSON editor | Object values, up to 16 KiB |
 
-Every add-on also gets the standard Start, Stop, automatic-start and Save settings controls. Settings are persisted under the current user's Rubber Ring application-data directory in `addons/<addon-id>.json`. Secret values are never sent back to the browser panel.
+Action buttons are likewise supplied by the add-on in its registration schema. They are executed as argument lists, not shell fragments.
 
-When a running add-on with `pass_config: true` has its settings changed, the manager restarts it so the process can reload the updated config file.
+## Shared API
 
-## 3. Registration contract
+Add-ons use the main application's single loopback API. They must not start another HTTP server or settings UI. Useful routes include:
 
-When the base app starts an add-on, it supplies:
+- `GET /health`
+- `GET /v1/state`
+- `GET /v1/diagnostics`
+- `POST /v1/events`
+- `POST /chat`
 
-```text
-RUBBER_RING_BASE_URL
-RUBBER_RING_ADDON_ID
-RUBBER_RING_ADDON_CONFIG
-RUBBER_RING_ADDON_REGISTRATION_TOKEN
-RUBBER_RING_ADDON_REGISTER_URL
-```
+Use a stable `source_id` when publishing notifications so an add-on can clear only its own events.
 
-The SDK sends `POST /v1/addons/register` with the add-on ID and UI schema, authenticated by the `X-Rubber-Ring-Addon-Token` header. The token is random per process lifetime and is invalidated when the add-on stops. Add-ons should not invent their own registration tokens or expose this endpoint outside loopback.
+## Add-on developer requirements
 
-If an add-on is manually launched without the base app's token, it can still run as a standalone process but it cannot register controls in the base UI. Start it through Rubber Ring's Add-ons panel to enable UI registration.
+- Use `register_addon()` after the base API is available.
+- Keep the main add-on process alive while it provides integration functionality.
+- Do not create another overlay server or browser settings page.
+- Read configuration from the `--config` path / `RUBBER_RING_ADDON_CONFIG` environment variable.
+- Write diagnostic output to the supplied log file; stdout/stderr are captured by the base process when launched there.
+- Rebuild the executable after changing the SDK or registration schema.
 
-## 4. Actions
+## Build and install
 
-Actions declared by the add-on are rendered as buttons in its card. The manager runs the add-on executable as a short-lived process with the action's string-list `args`, the same base API URL, config path and a short timeout. Do not put shell fragments in action arguments; they are passed as an argument list, not interpreted by a shell.
+`build_rubber_ring.py` copies each built executable into `dist/addons/<addon-id>/`. For a manual install, copy the folder under `dist/addons/` beside `RubberRingFollower.exe`. There is no `addons/manifest.json` and no add-on list to edit when adding a new executable.
 
-## 5. Shared API
+## OBS output and transparency
 
-Use `POST /v1/events` to send a notification. Include a stable `source_id` so one add-on can clear only its own events:
+The OBS Companion contributes an **Add / update full Rubber Ring overlay** action. It creates a Browser Source served by the base Rubber Ring HTTP server. The source renders the base application's live ring glyphs, horizontal text, pixel map, visualizer, Twitch chat bubbles, notifications, particles and click feedback on a Canvas 2D surface with per-pixel alpha. Do not apply Chroma Key. Place it above your game/display capture. Re-run the action after an update to refresh the Browser Source URL.
 
-```json
-{
-  "event": "example.connected",
-  "source_id": "example-addon",
-  "priority": "normal",
-  "layers": {"ring": true, "particles": true, "toast": true},
-  "duration": 5,
-  "text": "Example service connected",
-  "sound": "success"
-}
-```
+### Optional Windows desktop-window capture
 
-Other integrations can use `POST /v1/position`, `GET /v1/state`, and `GET /v1/diagnostics`. The Scheduler and OBS Companion use the same base API and do not create another listener, overlay or configuration website.
-
-## 6. Build and install
-
-Add the add-on's launcher metadata to `addons/manifest.json`, add a target to `build_rubber_ring.py`, and add its platform artifacts to `.github/workflows/build.yml` and `release-manifest.json`. Include `rubber_ring` in standalone/frozen builds if the add-on imports `rubber_ring.addon_sdk`.
-
-Place the executable in its declared `binary` / `binary_unix` subfolder beside `RubberRingFollower.exe` (or its platform equivalent).
-
-
-### Runtime liveness and controls
-
-Each add-on registers its own UI schema when the base app launches it. The SDK
-then sends an authenticated heartbeat every four seconds. The base app removes
-the contributed controls and actions when the process exits or no heartbeat is
-received for 15 seconds. User configuration remains saved; secret values stay
-redacted from API responses. Rebuild each add-on after changing the SDK so it
-contains the heartbeat client.
+If Rubber Ring is running with the Pyglet/OpenGL backend, the desktop overlay requests an 8-bit alpha framebuffer. In OBS, try **Window Capture** → `Rubber Ring Follower GPU Overlay`, **Modern (WGC)** or **Automatic**, **Allow Transparency** enabled, and **Premultiplied Alpha** enabled. Toggle premultiplied alpha if you see dark fringes. This is dependent on Windows capture, GPU and driver behaviour. The Tk fallback uses a colour key and is not equivalent to true per-pixel alpha. Use the Browser Source when consistent results are needed.

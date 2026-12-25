@@ -6,6 +6,7 @@ one loopback server and owns this state object.
 """
 from __future__ import annotations
 
+import copy
 import socket
 import threading
 import time
@@ -28,6 +29,9 @@ class RuntimeState:
             "gpu_device": "not reported", "last_error": None, "last_error_at": None,
         }
         self.integrations: dict[str, dict[str, Any]] = {}
+        # Live desktop overlay layers mirrored to the OBS Browser Source.
+        # This is presentation state only; the desktop renderer remains authoritative.
+        self.overlay_layers: dict[str, Any] = {}
         # Optional native OBS source bridge. The Browser Source uses HTTP and
         # does not depend on this socket.
         self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -66,6 +70,19 @@ class RuntimeState:
         except OSError:
             pass
 
+    def set_overlay_layers(self, payload: dict[str, Any]) -> None:
+        """Publish the current visual-layer snapshot for transparent OBS rendering."""
+        if not isinstance(payload, dict):
+            raise ValueError("Overlay layer state must be an object.")
+        # Cap payload size to prevent a malformed add-on or chat message from
+        # turning the source-state endpoint into an unbounded response.
+        snapshot = copy.deepcopy(payload)
+        encoded_size = len(__import__("json").dumps(snapshot, ensure_ascii=False).encode("utf-8"))
+        if encoded_size > 512 * 1024:
+            raise ValueError("Overlay layer state exceeds 512 KiB.")
+        with self.lock:
+            self.overlay_layers = snapshot
+
     def browser_source_active(self, max_age: float = 2.5) -> bool:
         with self.lock:
             last_seen = float(self.metrics.get("browser_source_last_seen", 0.0) or 0.0)
@@ -75,18 +92,20 @@ class RuntimeState:
         with self.lock:
             position = dict(self.position)
             metrics = dict(self.metrics)
-            integrations = dict(self.integrations)
+            integrations = copy.deepcopy(self.integrations)
+            overlay_layers = copy.deepcopy(self.overlay_layers)
         return {
             "position": position, "profile": self.profiles.current(),
             "events": self.events.snapshot(), "metrics": metrics,
-            "integrations": integrations, "server_time": time.time(),
+            "integrations": integrations, "overlay_layers": overlay_layers,
+            "server_time": time.time(),
         }
 
     def diagnostics(self) -> dict[str, Any]:
         snap = self.snapshot()
         return {
             "status": "ok", "uptime_seconds": round(time.time() - self.started, 1),
-            "renderer": "OBS Browser Source / WebGL2 with Canvas fallback (alpha)",
+            "renderer": "OBS Browser Source / Canvas 2D (per-pixel alpha)",
             "renderer_mode": snap["metrics"]["renderer_mode"],
             "gpu_device": snap["metrics"]["gpu_device"], "fps": snap["metrics"]["browser_fps"],
             "api": "healthy", "requests": snap["metrics"]["requests"],

@@ -1,70 +1,40 @@
-# Rubber Ring Follower – add-on liveness and OBS connection fixes
+# Rubber Ring Follower – drop-in add-ons and full OBS overlay rendering
 
-This update addresses the Add-ons panel showing `Unavailable`, stale controls remaining visible after an add-on exits, the Scheduler's blank manual console, and the OBS authentication error in the supplied log.
+## Add-on discovery and runtime UI
 
-## Add-on UI lifecycle
+- The base application has no integration catalogue and no `addons/manifest.json`.
+- It scans `addons/<package-id>/` for executables and companion files.
+- `.exe` and executable `.bin` files can be started as separate processes. `.dll`, `.so` and `.dylib` files are shown as package dependencies/native modules; they are not loaded unsafely into the Python application.
+- Each running add-on contributes its name, description, configuration fields and actions by calling `register_addon()` with its own schema.
+- The Add-ons panel is generic: it displays discovered files and renders controls only after the add-on registers.
+- The controls disappear when the process exits, its binary is removed or its heartbeat expires. Saved settings remain local; secret values remain redacted.
+- Fixed a config-reader regression in runtime registration and a stale discovery-card bug when package files are removed.
+- The runtime UI refresh signature now includes file, launch, running and registration state.
 
-- Add-ons publish their own settings and actions when they register with the base application.
-- Registered add-ons send a small authenticated heartbeat every 4 seconds.
-- If a process exits, its controls/actions are removed immediately on the next Add-ons refresh.
-- If a process is still alive but loses its heartbeat, its contributed controls/actions expire after 15 seconds.
-- Launcher cards remain visible so an add-on can be started again; only its runtime-contributed settings/actions disappear.
-- Saved settings remain on disk when controls disappear, including passwords. Password values remain redacted in the browser UI.
-- The Add-on Manager and renderer/profile runtime imports are isolated, so a renderer/profile import failure does not unnecessarily disable the Add-ons panel.
+## OBS full visual layer
 
-## OBS Companion authentication
+- The OBS Browser Source is served by the main Rubber Ring server; the OBS Companion does not start another HTTP server.
+- Replaced the earlier cursor-marker presentation with a full transparent Canvas 2D renderer using per-pixel alpha.
+- The base desktop renderer publishes its current animated node positions and visual state to the shared runtime.
+- The OBS source renders ring text glyphs, horizontal text, pixel map/sprite, audio visualizer cells, chat bubbles, notifications/toasts, Pyglet dust particles and click ripples.
+- Frames clear to alpha zero. No colour-key background and no desktop window capture is required.
+- OBS Companion adds/updates the Browser Source URL `http://127.0.0.1:8765/obs/?rr=full-alpha-v3` in the active scene. The contributed action is named “Add / update full Rubber Ring overlay”.
+- Updated renderer diagnostics to report Canvas 2D with per-pixel alpha.
 
-The supplied log reports:
+## Window-capture note
 
-`authentication enabled but no password provided`
+The Pyglet desktop overlay requests an 8-bit alpha framebuffer, so some Windows capture paths may capture it with transparency. The Tk fallback uses Windows `-transparentcolor`, which is colour-key transparency, not the same reliable per-pixel alpha surface. OBS Window Capture behaviour can vary with the capture method and Windows compositor. The recommended path is the transparent Browser Source, which draws the same live layers without capturing the desktop overlay window.
 
-This means OBS WebSocket authentication is enabled but the Companion is connecting with an empty password. It is not a GPU, Browser Source, or retry-loop failure.
+## Packaging
 
-1. In OBS, open **Tools → WebSocket Server Settings**.
-2. Copy the configured WebSocket password (do not send it in chat).
-3. Open the Rubber Ring control panel → **Add-ons** and start **OBS Studio Companion**.
-4. Wait for its runtime controls to appear, enter the password in **WebSocket password**, and click **Save settings**.
-5. The Companion restarts with the saved configuration. Its status should change from `Password required` / `Connecting` to `Connected`.
-
-The companion now reports a clear `needs-credentials` state for an empty/invalid password and suppresses `obsws_python` INFO connection-argument logs so credentials are not copied into logs.
-
-If OBS WebSocket authentication is deliberately disabled, an empty password is valid; the supplied log confirms that authentication is currently enabled.
-
-## Scheduler console
-
-- Manual Windows builds use a visible console and attach a stream log handler.
-- A manual launch prints a startup line and either confirms the connection to the Rubber Ring API or reports why it cannot connect.
-- When the base application starts the Scheduler, the manager hides its console and redirects output to the add-on log, avoiding an extra window.
-
-## Rebuild
-
-Build the updated base application and add-ons so each executable contains the updated shared add-on SDK:
-
-```powershell
-python build_rubber_ring.py
-```
-
-For targeted local rebuilds, use the component-specific options shown by:
-
-```powershell
-python build_rubber_ring.py --help
-```
-
-After rebuilding, replace the existing files in `dist` with the newly generated files before testing.
-
-## Logs
-
-- OBS Companion managed log: `%APPDATA%\RubberRingFollower\addons\logs\obs-companion.log`
-- Scheduler managed log: `%APPDATA%\RubberRingFollower\addons\logs\scheduler.log`
-- Manual OBS Companion default log: `%USERPROFILE%\.rubber_ring\obs_companion.log`
-- Manual Scheduler default log: `%USERPROFILE%\.rubber_ring\scheduler.log`
+- The Windows standalone ZIP now includes `dist/addons/<addon-id>/` contents when built, preserving drop-in discovery next to `RubberRingFollower.exe`.
+- No add-on list or static manifest needs to be edited when adding another package.
 
 ## Verification
 
-- `python -m unittest discover -s tests -v`: 45 tests passed.
-- `python -m compileall -q .`: passed.
-- `git diff --check`: passed.
-- Main control panel inline JavaScript: passed `node --check`.
-- OBS dashboard and overlay JavaScript: passed `node --check`.
+Unit tests cover file discovery, runtime registration, liveness removal, configuration persistence, OBS source setup, shared layer snapshots and alpha-renderer layer functions. Python compilation, JavaScript syntax and ZIP integrity are checked in the build environment. A Windows executable build and live OBS smoke test still need to be run on the target machine.
 
-The Windows executables and a live OBS WebSocket connection have not been built or smoke-tested in this Linux environment.
+## OBS window capture option
+
+- Documented an optional Windows Window Capture path for the Pyglet/OpenGL overlay, using OBS transparency and premultiplied-alpha settings where supported.
+- Kept the shared-server Browser Source as the recommended path because it renders the actual effect state with per-pixel alpha without relying on desktop capture.

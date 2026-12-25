@@ -54,6 +54,23 @@ class ServiceRuntimeTests(unittest.TestCase):
         self.assertEqual(diagnostics["api"], "healthy")
         self.assertEqual(diagnostics["active_notifications"], 0)
 
+    def test_overlay_layer_snapshot_is_deep_copied_for_obs_source(self):
+        layers = {
+            "ring": {"visible": True, "text": "RUBBER", "nodes": [{"x": 12.5, "y": -3.0}]},
+            "pixel_map": {"visible": True, "nodes": [{"x": 40, "y": 8, "color": "#FF00AA"}]},
+            "particles": [{"x": 1, "y": 2, "opacity": 0.5}],
+        }
+        self.runtime.set_overlay_layers(layers)
+        layers["ring"]["nodes"][0]["x"] = 999
+        snapshot = self.runtime.snapshot()
+        self.assertEqual(snapshot["overlay_layers"]["ring"]["nodes"][0]["x"], 12.5)
+        snapshot["overlay_layers"]["pixel_map"]["nodes"].clear()
+        self.assertEqual(len(self.runtime.snapshot()["overlay_layers"]["pixel_map"]["nodes"]), 1)
+
+    def test_overlay_layer_payload_is_bounded(self):
+        with self.assertRaisesRegex(ValueError, "512 KiB"):
+            self.runtime.set_overlay_layers({"message": "x" * (513 * 1024)})
+
     def test_stopped_integrations_are_not_reported_as_connected(self):
         with self.runtime.lock:
             self.runtime.integrations["obs-companion"] = {"status": "stopped"}

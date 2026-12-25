@@ -595,7 +595,7 @@ async def main(argv: list[str] | None = None) -> int:
         ENABLE_SOUNDS = bool(addon_settings["enable_sounds"])
     if addon_settings.get("channel"):
         os.environ["TWITCH_CHANNEL"] = str(addon_settings["channel"])
-    register_addon(ADDON_MANIFEST, api_url=RING_BASE_URL, addon_id="twitch-alerts")
+    register_addon(ADDON_MANIFEST, api_url=RING_BASE_URL)
 
     if args.check_api:
         if check_ring_health():

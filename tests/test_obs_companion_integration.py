@@ -71,7 +71,7 @@ class OBSBrowserSourceProvisioningTests(unittest.TestCase):
         self.assertEqual(requests["CreateInput"]["sceneName"], "Gameplay")
         self.assertEqual(requests["CreateInput"]["inputKind"], "browser_source")
         settings = requests["CreateInput"]["inputSettings"]
-        self.assertEqual(settings["url"], "http://127.0.0.1:8765/obs/")
+        self.assertEqual(settings["url"], "http://127.0.0.1:8765/obs/?rr=full-alpha-v3")
         self.assertEqual((settings["width"], settings["height"]), (2560, 1440))
         self.assertIn("SetSceneItemEnabled", requests)
         self.assertEqual(requests["SetSceneItemIndex"]["sceneItemIndex"], 1)
@@ -136,6 +136,14 @@ class OBSBrowserSourceProvisioningTests(unittest.TestCase):
             self.assertEqual(logger.level, module.logging.WARNING)
         finally:
             logger.setLevel(previous)
+
+    def test_companion_contributes_full_overlay_action_not_cursor_marker_action(self):
+        module = load_companion_with_fake_obs(lambda **_kwargs: None)
+        action = module.ADDON_MANIFEST["actions"][0]
+        self.assertEqual(action["id"], "add-source")
+        self.assertEqual(action["label"], "Add / update full Rubber Ring overlay")
+        self.assertIn("animated ring", action["description"].lower())
+        self.assertIn("notifications", action["description"].lower())
 
     def test_companion_default_points_to_base_api_only(self):
         class FakeClient:

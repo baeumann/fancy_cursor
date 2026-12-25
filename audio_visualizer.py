@@ -465,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
                         setattr(args, key, stored[key])
         except (OSError, json.JSONDecodeError):
             pass
-    register_addon(ADDON_MANIFEST, api_url=args.api_url, addon_id="audio-visualizer")
+    register_addon(ADDON_MANIFEST, api_url=args.api_url)
     if not 12 <= args.columns <= 32:
         parser.error("--columns must be between 12 and 32.")
     if not 4 <= args.rows <= 16:
