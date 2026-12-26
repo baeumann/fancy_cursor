@@ -83,7 +83,7 @@ The Windows overlay, the Nuitka builds, OBS and a real Windows job object could 
 - The base desktop renderer publishes its current animated node positions and visual state to the shared runtime.
 - The OBS source renders ring text glyphs, horizontal text, pixel map/sprite, audio visualizer cells, chat bubbles, notifications/toasts, Pyglet dust particles and click ripples.
 - Frames clear to alpha zero. No colour-key background and no desktop window capture is required.
-- OBS Companion adds/updates the Browser Source URL `http://127.0.0.1:8765/obs/?rr=full-alpha-v3` in the active scene. The contributed action is named “Add / update full Rubber Ring overlay”.
+- OBS Companion adds/updates the Browser Source URL `http://127.0.0.1:8765/obs/?rr=full-alpha-v4` in the active scene. The contributed action is named “Add / update full Rubber Ring overlay”.
 - Updated renderer diagnostics to report Canvas 2D with per-pixel alpha.
 
 ## Window-capture note
@@ -103,3 +103,13 @@ Unit tests cover file discovery, runtime registration, liveness removal, configu
 
 - Documented an optional Windows Window Capture path for the Pyglet/OpenGL overlay, using OBS transparency and premultiplied-alpha settings where supported.
 - Kept the shared-server Browser Source as the recommended path because it renders the actual effect state with per-pixel alpha without relying on desktop capture.
+
+
+# Rubber Ring Follower – dense burst smoke
+
+- Increased the smoke burst volume and ensured the renderer budgets puffs per source anchor, so each new glyph/pixel gets a visible cluster instead of spreading too few sprites across an entire word.
+- Increased smoke texture variety to 12 and strengthened domain warping / density-boundary variation for irregular, billowing silhouettes rather than round airbrush dots.
+- Raised the density of the puff core while keeping a feathered alpha edge and GPU linear/mipmap filtering.
+- Kept the effect transient: puffs are released within 75 ms and dissolve within about 0.7–1.2 seconds.
+- Updated the transparent OBS renderer's soft smoke gradient and the published particle limit so it can reproduce the denser desktop burst.
+- Added/updated regression checks for burst timing, puff volume, texture alpha and OBS particle payload size.

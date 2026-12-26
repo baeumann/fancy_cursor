@@ -35,5 +35,52 @@ class ReleaseValidationTests(unittest.TestCase):
                 validator.validate(root, manifest, "linux-x64", write_checksums=False)
 
 
+    def test_core_release_does_not_wait_for_macos_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifacts = root / "release-assets"
+            artifacts.mkdir()
+            (artifacts / "app-win.exe").write_bytes(b"windows")
+            (artifacts / "app-linux.tar.gz").write_bytes(b"linux")
+            (artifacts / "BUILD_INFO.json").write_text(json.dumps({
+                "version": "1.2.0", "revision": "abc123", "built_at_utc": "2026-12-25T00:00:00Z"
+            }), encoding="utf-8")
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({
+                "targets": {
+                    "windows-x64": ["app-win.exe", "BUILD_INFO.json"],
+                    "linux-x64": ["app-linux.tar.gz", "BUILD_INFO.json"],
+                    "macos-arm64": ["app-macos.zip", "BUILD_INFO.json"],
+                },
+                "policy": {"require_version_metadata": True}
+            }), encoding="utf-8")
+            files = validator.validate(artifacts, manifest, "core")
+            self.assertEqual({path.name for path in files}, {
+                "app-win.exe", "app-linux.tar.gz", "BUILD_INFO.json"
+            })
+            checksums = (artifacts / "SHA256SUMS.txt").read_text(encoding="utf-8")
+            self.assertIn("app-win.exe", checksums)
+            self.assertIn("app-linux.tar.gz", checksums)
+            self.assertNotIn("app-macos.zip", checksums)
+
+    def test_all_still_requires_macos_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifacts = root / "release-assets"
+            artifacts.mkdir()
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({
+                "targets": {
+                    "windows-x64": ["app-win.exe"],
+                    "linux-x64": ["app-linux.tar.gz"],
+                    "macos-arm64": ["app-macos.zip"],
+                }
+            }), encoding="utf-8")
+            (artifacts / "app-win.exe").write_bytes(b"windows")
+            (artifacts / "app-linux.tar.gz").write_bytes(b"linux")
+            with self.assertRaises(FileNotFoundError):
+                validator.validate(artifacts, manifest, "all", write_checksums=False)
+
+
 if __name__ == "__main__":
     unittest.main()

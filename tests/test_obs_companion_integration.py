@@ -71,7 +71,7 @@ class OBSBrowserSourceProvisioningTests(unittest.TestCase):
         self.assertEqual(requests["CreateInput"]["sceneName"], "Gameplay")
         self.assertEqual(requests["CreateInput"]["inputKind"], "browser_source")
         settings = requests["CreateInput"]["inputSettings"]
-        self.assertEqual(settings["url"], "http://127.0.0.1:8765/obs/?rr=full-alpha-v3")
+        self.assertEqual(settings["url"], "http://127.0.0.1:8765/obs/?rr=full-alpha-v4")
         self.assertEqual((settings["width"], settings["height"]), (2560, 1440))
         self.assertIn("SetSceneItemEnabled", requests)
         self.assertEqual(requests["SetSceneItemIndex"]["sceneItemIndex"], 1)

@@ -1,0 +1,187 @@
+name: Build macOS ARM64 release assets
+run-name: macOS ARM64 ${{ inputs.tag }} [${{ inputs.runner_label }}; retry ${{ inputs.retry_count }}]
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to attach macOS assets to (for example v1.2.0)
+        required: true
+        type: string
+      runner_label:
+        description: GitHub-hosted Apple Silicon runner label
+        required: true
+        default: macos-15
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+      retry_count:
+        description: Internal retry counter; normally leave at 0
+        required: true
+        default: 0
+        type: number
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: macos-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos:
+    name: Build all macOS ARM64 assets
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Verify native Apple Silicon runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          echo "Runner architecture: $arch"
+          if [[ "$arch" != "arm64" ]]; then
+            echo "::error::Expected an Apple Silicon ARM64 runner, got $arch. Refusing to publish an incorrectly labelled artifact."
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Restore Nuitka and compiler caches
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/nuitka-cache
+            ${{ runner.temp }}/ccache
+          key: nuitka-macos-arm64-py312-4.4.4-all-${{ github.sha }}
+          restore-keys: |
+            nuitka-macos-arm64-py312-4.4.4-all-
+
+      - name: Configure build caches
+        shell: bash
+        run: |
+          echo "NUITKA_CACHE_DIR=$RUNNER_TEMP/nuitka-cache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          echo "PIP_CACHE_DIR=$RUNNER_TEMP/pip-cache" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/nuitka-cache" "$RUNNER_TEMP/ccache" "$RUNNER_TEMP/pip-cache"
+          if ! command -v ccache >/dev/null 2>&1; then
+            brew install ccache
+          fi
+          ccache -M 500M
+
+      - name: Build all products on this single macOS runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Build sequentially to use one ARM64 runner allocation for the entire
+          # macOS release instead of six independent allocations.
+          python build_rubber_ring.py --main-only --experimental-nonwindows-build --version 1.0.0.0
+
+          mkdir -p package
+          app_path="$(find dist -maxdepth 3 -type d -name '*.app' -print -quit)"
+          if [[ -n "$app_path" ]]; then
+            ditto -c -k --sequesterRsrc --keepParent "$app_path" \
+              package/RubberRingFollower-macos-ARM64.zip
+          else
+            # The main build can emit a plain binary on some Nuitka versions.
+            main_binary="$(find dist -maxdepth 3 -type f \( -name 'RubberRingFollower' -o -name 'RubberRingFollower.bin' \) -print -quit)"
+            if [[ -z "$main_binary" ]]; then
+              echo "::error::Could not find the compiled macOS main-app output."
+              find dist -maxdepth 4 -print || true
+              exit 1
+            fi
+            ditto -c -k --sequesterRsrc --keepParent "$main_binary" \
+              package/RubberRingFollower-macos-ARM64.zip
+          fi
+
+          python build_rubber_ring.py --twitch-addon --version 1.0.0.0
+          test -s dist/twitch-addon/RubberRingTwitchAddon.bin
+          ditto -c -k --sequesterRsrc --keepParent \
+            dist/twitch-addon/RubberRingTwitchAddon.bin \
+            package/RubberRingTwitchAddon-macos-ARM64.zip
+
+          python build_rubber_ring.py --twitch-chat --version 1.0.0.0
+          test -s dist/twitch-chat-addon/RubberRingTwitchChat.bin
+          ditto -c -k --sequesterRsrc --keepParent \
+            dist/twitch-chat-addon/RubberRingTwitchChat.bin \
+            package/RubberRingTwitchChat-macos-ARM64.zip
+
+          python build_rubber_ring.py --audio-visualizer --version 1.0.0.0
+          test -s dist/audio-visualizer/RubberRingAudioVisualizer.bin
+          ditto -c -k --sequesterRsrc --keepParent \
+            dist/audio-visualizer/RubberRingAudioVisualizer.bin \
+            package/RubberRingAudioVisualizer-macos-ARM64.zip
+
+          python build_rubber_ring.py --obs-companion --version 1.0.0.0
+          test -s dist/obs-companion/RubberRingOBSCompanion.bin
+          ditto -c -k --sequesterRsrc --keepParent \
+            dist/obs-companion/RubberRingOBSCompanion.bin \
+            package/RubberRingOBSCompanion-macos-ARM64.zip
+
+          python build_rubber_ring.py --scheduler --version 1.0.0.0
+          test -s dist/scheduler-addon/RubberRingScheduler.bin
+          ditto -c -k --sequesterRsrc --keepParent \
+            dist/scheduler-addon/RubberRingScheduler.bin \
+            package/RubberRingScheduler-macos-ARM64.zip
+
+          for file in package/RubberRing*-macos-ARM64.zip; do
+            test -s "$file"
+            shasum -a 256 "$file" > "$file.sha256"
+          done
+          python tools/generate_build_info.py \
+            --version "${{ inputs.tag }}" \
+            --output package/MACOS_BUILD_INFO.json
+          ls -lah package
+
+      - name: Preserve macOS packages as an Actions artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: RubberRing-macos-ARM64-${{ inputs.tag }}
+          path: package/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Download current release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          mkdir -p release-assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release-assets
+
+      - name: Validate complete release and regenerate checksums
+        run: |
+          set -euo pipefail
+          cp package/RubberRing*-macos-ARM64.zip package/*.sha256 package/MACOS_BUILD_INFO.json release-assets/
+          python tools/validate_release.py --dir release-assets --platform macos-arm64
+          python tools/validate_release.py --dir release-assets --platform all
+
+      - name: Attach macOS assets to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets=(package/RubberRing*-macos-ARM64.zip package/*.sha256 package/MACOS_BUILD_INFO.json release-assets/SHA256SUMS.txt)
+          echo "Attaching native macOS ARM64 artifacts to $TAG"
+          if ! gh release upload "$TAG" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"; then
+            echo "::error::The macOS build succeeded, but GitHub rejected updating the published release. If immutable releases are enabled, assets cannot be appended after publication; disable immutability for this release flow or keep the release as a draft until all platforms are ready. The macOS packages remain available in this workflow's Actions artifact."
+            exit 1
+          fi

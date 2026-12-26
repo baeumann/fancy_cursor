@@ -21,6 +21,14 @@ def validate(artifact_dir: Path, manifest_path: Path, platform: str, write_check
     targets = manifest.get("targets", {})
     if platform == "all":
         names = sorted({name for values in targets.values() for name in values})
+    elif platform == "core":
+        # Windows/Linux are the release-critical artifacts. macOS ARM64 is
+        # attached by a separate workflow when a hosted Mac runner is available.
+        names = sorted({
+            name
+            for target in ("windows-x64", "linux-x64")
+            for name in targets.get(target, [])
+        })
     else:
         if platform not in targets:
             raise ValueError(f"Unknown platform '{platform}'. Choose: {', '.join(targets)}")
@@ -62,7 +70,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dir", type=Path, default=Path("dist"))
     parser.add_argument("--manifest", type=Path, default=Path(__file__).resolve().parents[1]/"release-manifest.json")
-    parser.add_argument("--platform", choices=("windows-x64", "linux-x64", "macos-arm64", "all"), required=True)
+    parser.add_argument("--platform", choices=("windows-x64", "linux-x64", "macos-arm64", "core", "all"), required=True)
     args = parser.parse_args()
     try:
         files = validate(args.dir, args.manifest, args.platform)

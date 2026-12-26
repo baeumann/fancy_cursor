@@ -30,6 +30,8 @@ class OBSAlphaRendererTests(unittest.TestCase):
                 self.assertIn(call_fragment, script)
         self.assertIn("state.overlay_layers", script)
         self.assertIn("/source/state", script)
+        self.assertIn("gradient.addColorStop(.24", script)  # dense smoke core
+        self.assertIn("gradient.addColorStop(.62", script)  # broad soft shoulder
 
     def test_desktop_opengl_overlay_requests_an_alpha_framebuffer(self):
         source = (ROOT / "gpu_renderer.py").read_text(encoding="utf-8")
@@ -46,7 +48,7 @@ class OBSAlphaRendererTests(unittest.TestCase):
         self.assertIn('"pixel_map": {', source)
         self.assertIn('"visualizer": {', source)
         self.assertIn('"chat": {"bubbles": chat_bubbles}', source)
-        self.assertIn('"particles": particles[:180]', source)
+        self.assertIn('"particles": particles[:220]', source)
         self.assertIn("runtime.set_overlay_layers(layers)", source)
 
 

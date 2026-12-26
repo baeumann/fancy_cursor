@@ -3070,7 +3070,7 @@ class RubberRingFollower:
             },
             "chat": {"bubbles": chat_bubbles},
             "toast": toast,
-            "particles": particles[:180],
+            "particles": particles[:220],
         }
         try:
             runtime.set_overlay_layers(layers)

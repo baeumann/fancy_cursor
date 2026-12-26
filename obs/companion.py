@@ -253,7 +253,7 @@ def add_browser_source(cfg: dict) -> str:
             # Bump this value whenever the Browser Source frontend changes so
             # an existing OBS input reloads the full-alpha renderer instead of
             # continuing to use a cached cursor-only page.
-            "url": str(cfg.get("api_url", "http://127.0.0.1:8765")).rstrip("/") + "/obs/?rr=full-alpha-v3",
+            "url": str(cfg.get("api_url", "http://127.0.0.1:8765")).rstrip("/") + "/obs/?rr=full-alpha-v4",
             "width": width,
             "height": height,
             "fps": 60,

@@ -475,8 +475,13 @@ class PygletCanvas:
             return []
 
     def _spawn_smoke(self, anchors: list[tuple[float, float]], rgb: tuple[int, ...], count: int, spread: float) -> int:
-        """A plume of high-resolution, softly filtered smoke sprites."""
-        puff_count = max(14, min(90, int(round(count * 2.4))))
+        """A dense, short-lived smoke burst with billows at every source point."""
+        # A burst needs overlapping volume, not a handful of individually visible
+        # sprites. Keep it bounded by the renderer's global particle cap.
+        # Effects often provide one anchor per glyph/pixel. Guarantee enough
+        # overlapping billows per anchor, not merely a fixed total burst size.
+        requested = max(float(count) * 4.0, float(len(anchors)) * 10.0)
+        puff_count = max(36, min(220, int(round(requested))))
         puffs = _smoke.spawn_puffs(self._particle_rng, anchors, tuple(int(c) for c in rgb[:3]), puff_count, float(spread), self.ui_scale)
         created = 0
         for puff in puffs:

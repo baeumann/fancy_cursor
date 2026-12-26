@@ -1,6 +1,7 @@
 """The smoke effect: textures, flow field, puff life cycle, and (when a display exists) the real GL canvas."""
 from __future__ import annotations
 
+import math
 import os
 import random
 import sys
@@ -40,6 +41,18 @@ class TextureTests(unittest.TestCase):
         ring = [alpha(size // 2 + step, size // 2) for step in range(0, size // 2)]
         self.assertGreater(len({value // 16 for value in ring}), 6)
 
+
+    def test_puff_edge_has_irregular_cloud_silhouette(self):
+        size = smoke.TEXTURE_SIZE
+        data = smoke.build_puff_texture(2048)
+        samples = []
+        for index in range(16):
+            angle = index * math.tau / 16
+            x = int(size / 2 + math.cos(angle) * 0.60 * size / 2)
+            y = int(size / 2 + math.sin(angle) * 0.60 * size / 2)
+            samples.append(data[(y * size + x) * 4 + 3])
+        self.assertGreater(max(samples) - min(samples), 35)
+
     def test_textures_are_repeatable_and_differ_between_seeds(self):
         self.assertEqual(smoke.build_puff_texture(3), smoke.build_puff_texture(3))
         self.assertNotEqual(smoke.build_puff_texture(3), smoke.build_puff_texture(4))
@@ -69,13 +82,16 @@ class PuffTests(unittest.TestCase):
     def burst(self, count=30, scale=1.0):
         return smoke.spawn_puffs(random.Random(5), [(100.0, 100.0), (300.0, 100.0)], (0, 255, 170), count, 8.0, scale)
 
-    def test_a_burst_is_released_over_time_and_mixes_billows_with_wisps(self):
+    def test_a_burst_releases_dense_billows_almost_together_with_a_few_wisps(self):
         puffs = self.burst()
         self.assertEqual(len(puffs), 30)
         self.assertTrue(all(puff.age <= 0 for puff in puffs))
-        self.assertGreater(max(-puff.age for puff in puffs), 0.2)
+        self.assertLessEqual(max(-puff.age for puff in puffs), 0.09)
         radii = sorted(puff.start_radius for puff in puffs)
         self.assertGreater(radii[-1], 1.6 * radii[0])
+        self.assertGreater(min(puff.peak_alpha for puff in puffs), 145)
+        self.assertGreater(sum(puff.start_radius for puff in puffs) / len(puffs), 10)
+        self.assertLess(max(puff.lifetime for puff in puffs), 1.4)
         self.assertTrue(all(0 <= puff.variant < smoke.TEXTURE_VARIANTS for puff in puffs))
 
     def test_sizes_follow_the_ui_scale(self):
@@ -103,6 +119,7 @@ class PuffTests(unittest.TestCase):
         self.assertTrue(0 < peak < len(alphas) - 1)             # fades in, then out
         self.assertLess(alphas[0], max(alphas) * 0.5)
         self.assertLess(alphas[-1], max(alphas) * 0.3)
+        self.assertGreater(max(alphas), 155)                  # clearly visible burst core
         self.assertLess(tints[-1], tints[0])                    # cools to a deeper tone
 
     def test_the_same_seed_gives_the_same_plume(self):

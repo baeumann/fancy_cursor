@@ -326,8 +326,12 @@
         const hex = /^#([0-9a-f]{6})$/i.exec(colorOr(particle.color) || '');
         const rgb = hex ? [0, 2, 4].map(i => parseInt(hex[1].slice(i, i + 2), 16)) : [220, 235, 255];
         const gradient = ctx.createRadialGradient(px, py, 0, px, py, radius);
-        gradient.addColorStop(0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},.95)`);
-        gradient.addColorStop(.45, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},.55)`);
+        // Dense centre with a broad feathered shoulder: the desktop renderer uses
+        // overlapping textured puffs, while OBS reproduces their volume with alpha
+        // gradients on the transparent Browser Source canvas.
+        gradient.addColorStop(0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},1)`);
+        gradient.addColorStop(.24, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},.88)`);
+        gradient.addColorStop(.62, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},.48)`);
         gradient.addColorStop(1, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0)`);
         ctx.fillStyle = gradient;
       } else {
