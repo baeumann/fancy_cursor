@@ -124,6 +124,8 @@ class AddonConnection:
         self.token = os.getenv("RUBBER_RING_ADDON_REGISTRATION_TOKEN", "").strip() if mode == "process" else ""
         self.config: dict[str, Any] = {}
         self.config_path: Path | None = None
+        self.approval = "approved" if mode == "process" else "pending"   # an add-on connected over HTTP must be allowed once in the panel
+        self.api_version = 0                    # the base reports its add-on API version when connected over HTTP
         self.connected = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -233,11 +235,17 @@ class AddonConnection:
             result = _request("POST", self.base_url + "/v1/addons/connect", self.token,
                               {"addon_id": self.addon_id, "manifest": self.manifest})
         except HTTPError as exc:
-            detail = ""
+            detail, denied = "", False
             try:
-                detail = json.loads(exc.read().decode("utf-8")).get("error", "")
+                body = json.loads(exc.read().decode("utf-8"))
+                detail, denied = body.get("error", ""), bool(body.get("denied"))
             except Exception:
                 pass
+            if exc.code == 403 and denied:
+                LOG.warning("Rubber Ring: %s", detail)
+                self._left_by_request = True
+                self._stop.set()
+                return False
             level = logging.WARNING if exc.code in (400, 409) else logging.DEBUG
             LOG.log(level, "Rubber Ring refused the connection (%s): %s", exc.code, detail)
             return False
@@ -246,9 +254,14 @@ class AddonConnection:
         self.token = str(result.get("token", ""))
         self.config = dict(result.get("config") or {})
         self.config_path = Path(result["config_path"]) if result.get("config_path") else None
+        self.approval = str(result.get("approval", "approved"))
+        self.api_version = int(result.get("api_version", 0) or 0)   # 0 = a base from before versions were reported
         self.connected.set()
         self._contact()
         LOG.info("Connected to Rubber Ring at %s as '%s'.", self.base_url, self.addon_id)
+        if self.approval == "pending":
+            LOG.info("Open the Rubber Ring panel and choose Allow to show this add-on's controls (asked once per add-on id)."
+        )
         return True
 
     def _run_http_mode(self) -> None:
@@ -289,6 +302,20 @@ class AddonConnection:
         kind = message.get("type")
         if kind == "shutdown":                      # Rubber Ring is being closed
             self.shutdown("Rubber Ring was closed.")
+        elif kind == "approved":                    # the user pressed Allow in the panel
+            self.approval = "approved"
+            self.config = dict(message.get("config") or {})
+            LOG.info("Allowed in the Rubber Ring panel.")
+            if self.on_config is not None:
+                try:
+                    self.on_config(dict(self.config))
+                except Exception:
+                    LOG.exception("The add-on's settings handler failed.")
+        elif kind == "denied":                      # the user pressed Deny: stay away for good
+            LOG.warning("Denied in the Rubber Ring panel; this add-on stays disconnected.")
+            self._left_by_request = True
+            self._stop.set()
+            self.connected.clear()
         elif kind == "disconnect":                  # the user pressed Disconnect in the panel
             LOG.info("Disconnected from the Rubber Ring panel.")
             self._left_by_request = True

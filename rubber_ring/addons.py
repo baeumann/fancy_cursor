@@ -36,7 +36,9 @@ SETTING_KEY = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 ACTION_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 HEARTBEAT_TIMEOUT_SECONDS = 12.0
 CONNECTION_TIMEOUT_SECONDS = 20.0       # an HTTP-connected add-on must poll (or heartbeat) at least this often
+API_VERSION = 1   # bumped only for changes that break existing add-ons; reported by /v1/health and on connect
 POLL_WAIT_SECONDS = 10.0
+MAX_LOG_BYTES = 64 * 1024
 ACTION_TIMEOUT_SECONDS = 30.0
 MAX_QUEUED_MESSAGES = 64
 SETTING_TYPES = {"text", "password", "number", "checkbox", "select", "json", "list"}
@@ -50,6 +52,10 @@ DISCOVERABLE_EXTENSIONS = {".exe", ".bin", ".dll", ".so", ".dylib"}
 
 class AddonConflict(Exception):
     """The add-on id is already in use by another live connection or process."""
+
+
+class AddonDenied(PermissionError):
+    """The user said no to this add-on id; it may not connect again until the decisions are reset."""
 
 
 class AddonGone(Exception):
@@ -127,7 +133,7 @@ class AddonHost:
     """Discover binaries from disk and host controls contributed at runtime."""
 
     def __init__(self, install_dir: str | Path, config_dir: str | Path, api_url: str,
-                 manifest_path: str | Path | None = None):
+                 manifest_path: str | Path | None = None, require_approval: bool = True):
         # manifest_path is accepted for backwards compatibility, but deliberately
         # ignored: discovery is based on files in addons/, never a built-in list.
         del manifest_path
@@ -143,6 +149,11 @@ class AddonHost:
             pass
         self._lock = threading.RLock()
         self._wake = threading.Condition(self._lock)
+        # A program that connects over HTTP is shown in the panel only after the user allowed it once;
+        # the decision is remembered per add-on id. Add-ons Rubber Ring itself launched are trusted.
+        self.require_approval = bool(require_approval)
+        self._approvals: dict[str, set[str]] = {"allowed": set(), "denied": set()}
+        self._load_approvals()
         self._sessions: dict[str, dict[str, Any]] = {}      # live HTTP connections
         self._dismissed: dict[str, tuple[float, str, dict]] = {}  # token -> (when, 'disconnect' | 'shutdown') for connections that were ended on purpose
         self._job = _KillOnCloseJob()                       # Windows: launched add-ons die with this process, even after a crash
@@ -448,6 +459,9 @@ class AddonHost:
                 expected = self._registration_tokens.get(addon_id, "")
                 if not (expected and current_token and hmac.compare_digest(expected, current_token)):
                     raise AddonConflict(f"'{addon_id}' is already connected. Disconnect it first, or pass its current token.")
+            if self.require_approval and addon_id in self._approvals["denied"]:
+                raise AddonDenied(f"'{addon_id}' was denied in the Rubber Ring panel. Use \"Forget add-on decisions\" there to ask again.")
+            approved = (not self.require_approval) or addon_id in self._approvals["allowed"]
             self._close_session(addon_id)
             descriptor = self._addons.get(addon_id)
             if descriptor is None:
@@ -464,20 +478,76 @@ class AddonHost:
             self._registration_tokens[addon_id] = token
             self._last_heartbeat[addon_id] = time.monotonic()
             self._last_errors.pop(addon_id, None)
-            self._sessions[addon_id] = {"token": token, "queue": [], "pending": {}, "closed": False}
-            config = self._read_config(addon_id)
-            changed = False
-            for field in descriptor["settings"]:
-                if field["key"] not in config:
-                    config[field["key"]] = copy.deepcopy(field.get("default"))
-                    changed = True
-            if changed:
-                self._write_config(addon_id, config)
-            return {"connected": True, "addon_id": addon_id, "token": token,
+            self._sessions[addon_id] = {"token": token, "queue": [], "pending": {}, "closed": False, "approved": approved}
+            config: dict[str, Any] = {}
+            if approved:
+                config = self._apply_defaults(addon_id, descriptor)
+            return {"connected": True, "addon_id": addon_id, "token": token, "api_version": API_VERSION,
+                    "approval": "approved" if approved else "pending",
                     "schema_revision": descriptor["schema_revision"],
                     "config": config, "config_path": str(self._config_path(addon_id)),
                     "poll_url": f"{self.api_url}/v1/addons/{addon_id}/poll",
                     "poll_wait_seconds": POLL_WAIT_SECONDS, "timeout_seconds": CONNECTION_TIMEOUT_SECONDS}
+
+    def _apply_defaults(self, addon_id: str, descriptor: dict[str, Any]) -> dict[str, Any]:
+        config = self._read_config(addon_id)
+        changed = False
+        for field in descriptor["settings"]:
+            if field["key"] not in config:
+                config[field["key"]] = copy.deepcopy(field.get("default"))
+                changed = True
+        if changed:
+            self._write_config(addon_id, config)
+        return config
+
+    def _is_approved(self, addon_id: str) -> bool:
+        session = self._sessions.get(addon_id)
+        return session is None or bool(session.get("approved", True))
+
+    # -- approvals ------------------------------------------------------------
+
+    def _approvals_path(self) -> Path:
+        return self.config_dir / "_approvals.json"   # ids cannot start with "_", so no add-on can collide with it
+
+    def _load_approvals(self) -> None:
+        try:
+            stored = json.loads(self._approvals_path().read_text(encoding="utf-8"))
+            for key in ("allowed", "denied"):
+                self._approvals[key] = {str(item) for item in stored.get(key, []) if isinstance(item, str) and ADDON_ID.fullmatch(item)}
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def _save_approvals(self) -> None:
+        temporary = self._approvals_path().with_suffix(".json.tmp")
+        temporary.write_text(json.dumps({key: sorted(value) for key, value in self._approvals.items()}, indent=2), encoding="utf-8")
+        temporary.replace(self._approvals_path())
+
+    def decide(self, addon_id: str, allow: bool) -> dict[str, Any]:
+        """The user allows or denies a program that connected over HTTP (the decision is remembered)."""
+        addon_id = str(addon_id or "").strip()
+        if not ADDON_ID.fullmatch(addon_id):
+            raise ValueError("Unknown add-on id.")
+        with self._lock:
+            self._approvals["allowed" if allow else "denied"].add(addon_id)
+            self._approvals["denied" if allow else "allowed"].discard(addon_id)
+            self._save_approvals()
+            session = self._sessions.get(addon_id)
+            if allow and session is not None and not session.get("approved", True):
+                session["approved"] = True
+                config = self._apply_defaults(addon_id, self._addons[addon_id])
+                session["queue"].append({"type": "approved", "config": config})
+                self._wake.notify_all()
+            elif not allow and session is not None:
+                self._close_session(addon_id, notify=True, kind="denied")
+                self._deactivate_runtime(addon_id)
+            return {"addon_id": addon_id, "allowed": bool(allow)}
+
+    def reset_approvals(self) -> dict[str, Any]:
+        """Forget every decision: programs ask again the next time they connect."""
+        with self._lock:
+            self._approvals = {"allowed": set(), "denied": set()}
+            self._save_approvals()
+            return {"allowed": [], "denied": []}
 
     def _session(self, addon_id: str, token: str) -> dict[str, Any]:
         session = self._sessions.get(addon_id)
@@ -532,11 +602,13 @@ class AddonHost:
         """The add-on's own, unredacted settings (secrets included) for the add-on itself."""
         with self._lock:
             self._session(addon_id, token)
+            if not self._is_approved(addon_id):
+                return {}                                   # nothing is shared before the user allowed the add-on
             return self._defaults(addon_id, self._descriptor(addon_id))
 
     def _push_config(self, addon_id: str) -> bool:
         session = self._sessions.get(addon_id)
-        if session is None or session.get("closed"):
+        if session is None or session.get("closed") or not session.get("approved", True):
             return False
         session["queue"] = [m for m in session["queue"] if m.get("type") != "config"][-MAX_QUEUED_MESSAGES:]
         session["queue"].append({"type": "config", "config": self._defaults(addon_id, self._addons[addon_id])})
@@ -695,6 +767,8 @@ class AddonHost:
             raise ValueError("Add-on settings must be an object.")
         descriptor = self._descriptor(addon_id)
         with self._lock:
+            if not self._is_approved(addon_id):
+                raise PermissionError("Allow this add-on first.")
             config = self._defaults(addon_id, descriptor)
             fields = {str(f["key"]): f for f in descriptor.get("settings", []) if isinstance(f, dict) and f.get("key")}
             values = payload.get("settings", payload)
@@ -751,6 +825,31 @@ class AddonHost:
         return {"running": running, "pid": process.pid if running and process is not None else None,
                 "last_error": self._last_errors.get(addon_id)}
 
+    def read_log(self, addon_id: str, lines: int = 200) -> dict[str, Any]:
+        """The last ``lines`` lines (at most 64 KiB) of an add-on's log file, for the panel's log viewer."""
+        if not ADDON_ID.fullmatch(addon_id or ""):
+            raise KeyError(addon_id)
+        lines = max(1, min(1000, int(lines)))
+        path = self._log_path(addon_id)
+        with self._lock:
+            known = addon_id in self._addons or addon_id in self._sessions
+        if not known and not path.exists():
+            raise KeyError(addon_id)
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as handle:
+                handle.seek(max(0, size - MAX_LOG_BYTES))
+                raw = handle.read()
+        except OSError:
+            return {"addon_id": addon_id, "available": False, "text": "",
+                    "note": "This add-on has no log file here. Add-ons that connect over HTTP keep their own logs."}
+        text = raw.decode("utf-8", errors="replace")
+        if size > MAX_LOG_BYTES:
+            text = text.split("\n", 1)[-1]                  # the first line is probably cut in half
+        text = "\n".join(text.splitlines()[-lines:])
+        return {"addon_id": addon_id, "available": True, "text": text, "size": size,
+                "truncated": size > MAX_LOG_BYTES or len(raw.splitlines()) > lines}
+
     @staticmethod
     def _tail(path: Path, limit: int = 1800) -> str:
         try:
@@ -796,12 +895,16 @@ class AddonHost:
                 process = self._process_status(addon_id)
                 registered = bool(descriptor.get("registered")) and addon_id in self._last_heartbeat
                 over_http = addon_id in self._sessions
+                waiting = over_http and not self._is_approved(addon_id)
+                if waiting:
+                    registered = False                      # its controls stay hidden until the user allows it
                 integration = integrations.get(addon_id, {}) if isinstance(integrations, dict) else {}
                 executable = descriptor.get("executable")
                 files = list(descriptor.get("files", []))
                 items.append({
                     "id": addon_id,
-                    "name": descriptor.get("name") if registered else _pretty_name(addon_id),
+                    "name": descriptor.get("name") if (registered or waiting) else _pretty_name(addon_id),
+                    "approval": "pending" if waiting else None,
                     "description": descriptor.get("description", "") if registered else "",
                     "file_label": ", ".join(files),
                     "files": files,
@@ -811,7 +914,7 @@ class AddonHost:
                     "registered": registered,
                     "config": self.public_config(addon_id),
                     "running": process["running"] or over_http,
-                    "connection": descriptor.get("connection") if registered else None,
+                    "connection": descriptor.get("connection") if (registered or waiting) else None,
                     "pid": process["pid"],
                     "last_error": process["last_error"],
                     "integration_status": integration.get("status") if registered and isinstance(integration, dict) else None,
@@ -875,6 +978,8 @@ class AddonHost:
         if action is None:
             raise ValueError(f"Unknown action '{action_id}' for add-on '{addon_id}'.")
         if addon_id in self._sessions:
+            if not self._is_approved(addon_id):
+                raise PermissionError("Allow this add-on first.")
             return self._run_http_action(addon_id, action)
         command, env, working_dir = self._command(addon_id, list(action.get("args", [])))
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0

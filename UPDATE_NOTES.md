@@ -1,3 +1,34 @@
+# Rubber Ring Follower – safer add-on API, scheduler catch-up, samples, GPU-style smoke
+
+## Security
+
+- **Origin/Host guard** (`rubber_ring/guard.py`) on every route: wrong `Host` (DNS rebinding), foreign `Origin` and `Sec-Fetch-Site: cross-site` get `403`. Web pages can no longer post events, toasts or add-on commands. Scripts and the SDK are unaffected.
+- **Approval for HTTP add-ons.** A program that connects over HTTP appears as *waiting for your decision* (Allow / Deny); settings, controls and config stay hidden until then. Decisions are stored in `_approvals.json` next to the add-on settings; **Forget add-on decisions** resets them. New protocol pieces: `approval` in the connect reply, poll messages `approved` / `denied`, `POST /addons/<id>/approve|deny`, `POST /addons/approvals/reset`. Folder add-ons started by Rubber Ring are trusted. This protects against impostors, accidents and web pages, **not** against malware running as the user.
+
+## Scheduler
+
+- Catch-up: a missed reminder fires up to *Catch up for (minutes)* late (default 10), once per day; reminders created after their time are not fired late; a toast that failed is retried.
+- Buttons **Test** and **Snooze last**; settings `catch_up_minutes`, `snooze_minutes`.
+
+## Platform
+
+- `POST /v1/toast` accepts `duration` (1-60 s) and `color` (`#RRGGBB`); the OBS source draws the label and accent too.
+- `api_version` (now `1`) in `GET /v1/health` and the connect reply; the SDK exposes `connection.api_version`.
+- Panel: per-add-on **Log** viewer (`GET /addons/<id>/log?lines=`), and unsaved edits in settings and list tables survive a redraw (marked "Unsaved changes are kept here until you press Save").
+- Samples for Node.js, C# and plain Python in `examples/addons/`, and `addons/manifest.schema.json`.
+
+## Visuals
+
+- Notification smoke is now rendered like GPU particle smoke: soft, mip-mapped noise textures (billows and wisps), curl-noise motion that is divergence-free, buoyancy, growth, cooling colour and staggered release. The OBS Browser Source draws the same puffs as soft radial gradients. Without OpenGL textures the old dust is used.
+
+## Tests and CI
+
+- New workflow `.github/workflows/tests.yml`: Windows, Linux (xvfb) and macOS, Python 3.10 and 3.12, plus a job that builds and runs the C# sample.
+- New tests: guard, approval, platform services, smoke, sample add-ons, scheduler catch-up/snooze, closing with the base, log endpoint and `api_version`, Windows job object (Windows only).
+- Not run where this was written: real Windows (overlay, job object, Nuitka builds), OBS, a real GPU, the C# sample.
+
+---
+
 # Rubber Ring Follower – platform-only base, HTTP-connected add-ons
 
 ## What changed

@@ -273,16 +273,17 @@
     ctx.save();
     ctx.fillStyle = '#101820';
     ctx.fillRect(x, y, width, height);
-    ctx.strokeStyle = '#00FFAA';
+    const accent = /^#[0-9a-f]{6}$/i.test(String(toast.color || '')) ? toast.color : '#00FFAA';
+    ctx.strokeStyle = accent;
     ctx.lineWidth = Math.max(1, 2 * unitX);
     ctx.strokeRect(x, y, width, height);
-    ctx.fillStyle = '#00FFAA';
+    ctx.fillStyle = accent;
     ctx.fillRect(x + 2 * unitX, y + 2 * unitY, 5 * unitX, height - 4 * unitY);
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#00FFAA';
+    ctx.fillStyle = accent;
     ctx.font = `700 ${Math.max(8, 9 * unitX)}px Segoe UI, sans-serif`;
-    ctx.fillText(`REMINDER  ·  ${timeText}`, x + 22 * unitX, y + 22 * unitY, width - 44 * unitX);
+    ctx.fillText(`${String(toast.label || 'REMINDER')}  ·  ${timeText}`, x + 22 * unitX, y + 22 * unitY, width - 44 * unitX);
     ctx.fillStyle = '#FFFFFF';
     ctx.font = `700 ${Math.max(12, 17 * unitX)}px Segoe UI, sans-serif`;
     ctx.fillText(title, x + 22 * unitX, y + 66 * unitY, width - 44 * unitX);
@@ -318,10 +319,22 @@
     for (const particle of incoming) {
       const px = cursor.x + Number(particle.x || 0) * scaleX * profileScale;
       const py = cursor.y + Number(particle.y || 0) * scaleY * profileScale;
+      const radius = Math.max(.5, Number(particle.radius || 1.2) * scaleX * profileScale);
       ctx.globalAlpha = clamp(Number(particle.opacity ?? .6), 0, 1);
-      ctx.fillStyle = colorOr(particle.color);
+      if (particle.soft) {
+        // smoke: a soft, fading puff instead of a hard dot (the overlay window uses textured sprites)
+        const hex = /^#([0-9a-f]{6})$/i.exec(colorOr(particle.color) || '');
+        const rgb = hex ? [0, 2, 4].map(i => parseInt(hex[1].slice(i, i + 2), 16)) : [220, 235, 255];
+        const gradient = ctx.createRadialGradient(px, py, 0, px, py, radius);
+        gradient.addColorStop(0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},.95)`);
+        gradient.addColorStop(.45, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},.55)`);
+        gradient.addColorStop(1, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0)`);
+        ctx.fillStyle = gradient;
+      } else {
+        ctx.fillStyle = colorOr(particle.color);
+      }
       ctx.beginPath();
-      ctx.arc(px, py, Math.max(.5, Number(particle.radius || 1.2) * scaleX * profileScale), 0, Math.PI * 2);
+      ctx.arc(px, py, radius, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.globalAlpha = 1;

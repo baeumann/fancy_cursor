@@ -48,17 +48,21 @@ try:
 except ImportError:  # pragma: no cover - only available on Windows
     winsound = None
 
+# Not isolated on purpose: if the request guard cannot load, the app must not start unguarded.
+from rubber_ring.guard import check_request
+
 # Add-ons are independent processes. The base app owns the only HTTP server,
 # the shared event state and the extension points used by add-on settings UI.
 # Keep imports isolated: a profile/renderer import problem must not disable the
 # add-on host and make the entire Add-ons panel report "Unavailable".
 try:
-    from rubber_ring.addons import AddonHost
+    from rubber_ring.addons import API_VERSION as ADDON_API_VERSION, AddonHost
     from rubber_ring import addon_api
     from rubber_ring.toast import normalize_toast
     ADDON_HOST_IMPORT_ERROR: Exception | None = None
 except Exception as addon_host_import_error:  # pragma: no cover - damaged optional package
     AddonHost = None  # type: ignore[assignment,misc]
+    ADDON_API_VERSION = 0
     addon_api = None  # type: ignore[assignment]
     normalize_toast = None  # type: ignore[assignment]
     ADDON_HOST_IMPORT_ERROR = addon_host_import_error
@@ -491,6 +495,8 @@ HTML_UI = r"""<!DOCTYPE html>
     .addon-check input { flex: 0 0 auto; width: 17px; min-height: 17px; height: 17px; margin: 0; accent-color: #00ffaa; }
     .addon-message { min-height: 1.2em; margin-top: 9px; color: #9da8af; font-size: .78rem; white-space: pre-wrap; overflow-wrap: anywhere; }
     .addon-message.error { color: #ff8585; }
+    .addon-log { margin: 10px 0 0; padding: 10px 12px; max-height: 260px; overflow: auto; background: #0b1014; border: 1px solid #25313a; border-radius: 6px; color: #b8c4cc; font: .74rem/1.45 Consolas, "Courier New", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .addon-draft-note { margin-top: 6px; color: #ffd37a; font-size: .76rem; }
     .addon-actions { margin-top: 10px; }
     .addon-actions button { min-height: 34px; padding: 7px 10px; font-size: .8rem; }
     .addon-origin { margin: 4px 0 0; color: #8d99a3; font-size: .76rem; }
@@ -557,6 +563,7 @@ HTML_UI = r"""<!DOCTYPE html>
       <p class="subtle">Rubber Ring is the platform; add-ons add everything else. Drop an add-on into the addons folder, or start any program that connects over HTTP (see the README). It appears here while it is connected, with its own controls, and disappears when it disconnects.</p>
       <div id="addons-list" aria-live="polite"></div>
       <div class="addon-message" id="addons-message" role="status" aria-live="polite"></div>
+      <div class="controls addon-actions"><button class="secondary" id="addons-forget" type="button">Forget add-on decisions</button></div>
     </section>
 
     <section class="card">
@@ -800,6 +807,8 @@ HTML_UI = r"""<!DOCTYPE html>
     const addonsCount = document.getElementById('addons-count');
     const addonsMessage = document.getElementById('addons-message');
     let lastAddonSignature = '';
+    const addonDrafts = {};        // unsaved edits per add-on id, kept when the cards are redrawn
+    const openAddonLogs = new Set();
 
     function escapeHtml(value) {
       return String(value ?? '').replace(/[&<>"']/g, char => ({
@@ -902,6 +911,7 @@ HTML_UI = r"""<!DOCTYPE html>
 
     function addonStateLabel(addon) {
       if (addon.last_error) return ['Error', 'error'];
+      if (addon.approval === 'pending') return ['Waiting for your decision', 'error'];
       if (addon.connection === 'http') return ['Connected over HTTP', 'running'];
       if (addon.running && addon.integration_status === 'needs-credentials') return ['Password required', 'error'];
       if (addon.running && addon.integration_status === 'connected') return ['Connected', 'running'];
@@ -913,7 +923,7 @@ HTML_UI = r"""<!DOCTYPE html>
 
     function renderAddons(items) {
       addonsCount.textContent = items.length === 1 ? '1 add-on' : `${items.length} add-ons`;
-      lastAddonSignature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}:${addon.running ? 1 : 0}:${addon.launchable ? 1 : 0}:${addon.connection || ''}:${addon.origin || ''}:${addon.file_label || ''}`).join('|');
+      lastAddonSignature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}:${addon.running ? 1 : 0}:${addon.launchable ? 1 : 0}:${addon.connection || ''}:${addon.approval || ''}:${addon.origin || ''}:${addon.file_label || ''}`).join('|');
       if (!items.length) {
         addonsList.innerHTML = '<div class="addon-description">No add-ons yet. Drop an add-on executable into the <code>addons</code> folder beside Rubber Ring Follower, or start a program that connects over HTTP. Its controls appear here as soon as it is connected.</div>';
         return;
@@ -924,6 +934,17 @@ HTML_UI = r"""<!DOCTYPE html>
         const actions = addon.registered ? (addon.actions || []).map(action =>
           `<button class="secondary" type="button" data-addon-action="${escapeHtml(action.id)}" data-addon-id="${escapeHtml(addon.id)}">${escapeHtml(action.label || action.id)}</button>`
         ).join('') : '';
+        if (addon.approval === 'pending') {
+          return `<article class="addon-item" data-addon-card="${escapeHtml(addon.id)}">
+            <div class="addon-heading"><h3 class="addon-name">${escapeHtml(addon.name)}</h3><span class="addon-state error" data-addon-state>${escapeHtml(state[0])}</span></div>
+            <p class="addon-description">A program on this PC wants to appear here as the add-on <code>${escapeHtml(addon.id)}</code>. If you did not start it, deny it. Until you allow it, its controls and settings stay hidden and nothing is shared with it.</p>
+            <div class="controls addon-actions">
+              <button class="primary" type="button" data-addon-command="approve" data-addon-id="${escapeHtml(addon.id)}">Allow</button>
+              <button type="button" data-addon-command="deny" data-addon-id="${escapeHtml(addon.id)}">Deny</button>
+            </div>
+            <div class="addon-message" data-addon-message></div>
+          </article>`;
+        }
         const message = addon.last_error || (!addon.launchable && addon.connection !== 'http' ? 'Native module detected. Put it beside its add-on executable in the same folder.' : '');
         return `<article class="addon-item" data-addon-card="${escapeHtml(addon.id)}">
           <div class="addon-heading"><h3 class="addon-name">${escapeHtml(addon.name)}</h3><span class="addon-state ${state[1]}" data-addon-state>${escapeHtml(state[0])}</span></div>
@@ -933,11 +954,79 @@ HTML_UI = r"""<!DOCTYPE html>
             <button class="primary" type="button" data-addon-command="start" data-addon-id="${escapeHtml(addon.id)}" ${addon.running || !addon.launchable ? 'disabled' : ''} ${addon.origin === 'connection' ? 'hidden' : ''}>Start</button>
             <button type="button" data-addon-command="stop" data-addon-id="${escapeHtml(addon.id)}" ${!addon.running ? 'disabled' : ''}>${addon.connection === 'http' ? 'Disconnect' : 'Stop'}</button>
             ${addon.registered ? '<button class="secondary" type="button" data-addon-command="save" data-addon-id="' + escapeHtml(addon.id) + '">Save</button>' : ''}
+            <button class="secondary" type="button" data-addon-command="log" data-addon-id="${escapeHtml(addon.id)}">${openAddonLogs.has(addon.id) ? 'Hide log' : 'Log'}</button>
           </div>
           ${actions ? `<div class="controls addon-actions">${actions}</div>` : ''}
           <div class="addon-message ${addon.last_error || (!addon.launchable && addon.connection !== 'http') ? 'error' : ''}" data-addon-message>${escapeHtml(message)}</div>
+          <div class="addon-draft-note" data-addon-draft-note hidden>Unsaved changes are kept here until you press Save.</div>
+          <pre class="addon-log" data-addon-log hidden></pre>
         </article>`;
       }).join('');
+      applyAddonDrafts(items);
+      openAddonLogs.forEach(id => loadAddonLog(id));
+    }
+
+    function noteListDraft(editor) {
+      const card = editor.closest('[data-addon-card]');
+      if (!card) return;
+      const draft = addonDrafts[card.dataset.addonCard] || (addonDrafts[card.dataset.addonCard] = { settings: {}, lists: {} });
+      draft.lists[editor.dataset.addonList] = readAddonList(editor);
+      showDraftNote(card, true);
+    }
+
+    function noteAddonDraft(target) {
+      const card = target.closest('[data-addon-card]');
+      if (!card || !target.closest('.addon-settings') || target.type === 'password') return;
+      const editor = target.closest('[data-addon-list]');
+      if (editor) { noteListDraft(editor); return; }
+      const key = target.dataset.addonSetting;
+      if (!key) return;
+      const draft = addonDrafts[card.dataset.addonCard] || (addonDrafts[card.dataset.addonCard] = { settings: {}, lists: {} });
+      draft.settings[key] = target.type === 'checkbox' ? target.checked : target.value;
+      showDraftNote(card, true);
+    }
+
+    function showDraftNote(card, visible) {
+      const note = card.querySelector('[data-addon-draft-note]');
+      if (note) note.hidden = !visible;
+    }
+
+    function applyAddonDrafts(items) {
+      const present = new Set(items.map(addon => addon.id));
+      for (const id of Object.keys(addonDrafts)) if (!present.has(id)) delete addonDrafts[id];
+      for (const [id, draft] of Object.entries(addonDrafts)) {
+        const card = addonsList.querySelector(`[data-addon-card="${CSS.escape(id)}"]`);
+        if (!card) continue;
+        for (const [key, value] of Object.entries(draft.settings)) {
+          const input = card.querySelector(`[data-addon-setting="${CSS.escape(key)}"]`);
+          if (!input) continue;
+          if (input.type === 'checkbox') input.checked = !!value; else input.value = value;
+        }
+        for (const [key, rows] of Object.entries(draft.lists)) {
+          const editor = card.querySelector(`[data-addon-list="${CSS.escape(key)}"]`);
+          if (!editor) continue;
+          const columns = JSON.parse(editor.dataset.columns || '[]');
+          editor.querySelector('tbody').innerHTML = rows.map(row => listRowHtml(columns, row)).join('');
+          editor.querySelector('[data-list-empty]').hidden = rows.length > 0;
+        }
+        showDraftNote(card, true);
+      }
+    }
+
+    async function loadAddonLog(addonId) {
+      const card = addonsList.querySelector(`[data-addon-card="${CSS.escape(addonId)}"]`);
+      const box = card?.querySelector('[data-addon-log]');
+      if (!box) return;
+      try {
+        const result = await request(`/addons/${encodeURIComponent(addonId)}/log?lines=200`);
+        const stick = box.hidden || box.scrollTop + box.clientHeight >= box.scrollHeight - 8;
+        box.textContent = result.available ? (result.text || '(The log is empty.)') : (result.note || 'No log available.');
+        box.hidden = false;
+        if (stick) box.scrollTop = box.scrollHeight;
+      } catch (error) {
+        box.textContent = `Could not read the log: ${error.message}`;
+        box.hidden = false;
+      }
     }
 
     function updateAddonStatuses(items) {
@@ -964,9 +1053,10 @@ HTML_UI = r"""<!DOCTYPE html>
       try {
         const result = await request('/addons');
         const items = result.addons || [];
-        const signature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}:${addon.running ? 1 : 0}:${addon.launchable ? 1 : 0}:${addon.connection || ''}:${addon.origin || ''}:${addon.file_label || ''}`).join('|');
+        const signature = items.map(addon => `${addon.id}:${addon.schema_revision || 0}:${addon.registered ? 1 : 0}:${addon.running ? 1 : 0}:${addon.launchable ? 1 : 0}:${addon.connection || ''}:${addon.approval || ''}:${addon.origin || ''}:${addon.file_label || ''}`).join('|');
         if (render || signature !== lastAddonSignature) renderAddons(items);
         else updateAddonStatuses(items);
+        openAddonLogs.forEach(id => loadAddonLog(id));
       } catch (error) {
         addonsCount.textContent = 'Unavailable';
         addonsMessage.textContent = `Could not load add-ons: ${error.message}. The panel will retry automatically.`;
@@ -996,8 +1086,21 @@ HTML_UI = r"""<!DOCTYPE html>
       });
       const password = card.querySelector('[data-addon-setting="password"]');
       if (password) password.value = '';
+      delete addonDrafts[addonId];
+      showDraftNote(card, false);
       return result;
     }
+
+    document.getElementById('addons-forget').addEventListener('click', async () => {
+      try {
+        await request('/addons/approvals/reset', { method: 'POST', body: '{}' });
+        addonsMessage.classList.remove('error');
+        addonsMessage.textContent = 'Forgotten. Programs that connect over HTTP will ask for your decision again.';
+      } catch (error) {
+        addonsMessage.classList.add('error');
+        addonsMessage.textContent = error.message;
+      }
+    });
 
     addonsList.addEventListener('click', event => {
       const editor = event.target.closest('[data-addon-list]');
@@ -1012,7 +1115,10 @@ HTML_UI = r"""<!DOCTYPE html>
         body.rows[body.rows.length - 1].querySelector('input, select')?.focus();
       } else return;
       empty.hidden = body.rows.length > 0;
+      noteListDraft(editor);
     });
+    addonsList.addEventListener('input', event => noteAddonDraft(event.target));
+    addonsList.addEventListener('change', event => noteAddonDraft(event.target));
 
     addonsList.addEventListener('click', async event => {
       const button = event.target.closest('button[data-addon-id]');
@@ -1020,6 +1126,13 @@ HTML_UI = r"""<!DOCTYPE html>
       const addonId = button.dataset.addonId;
       const card = addonsList.querySelector(`[data-addon-card="${CSS.escape(addonId)}"]`);
       const message = card?.querySelector('[data-addon-message]');
+      if (button.dataset.addonCommand === 'log') {
+        const box = card?.querySelector('[data-addon-log]');
+        if (!box) return;
+        if (openAddonLogs.has(addonId)) { openAddonLogs.delete(addonId); box.hidden = true; button.textContent = 'Log'; }
+        else { openAddonLogs.add(addonId); button.textContent = 'Hide log'; box.hidden = false; box.textContent = 'Loading…'; await loadAddonLog(addonId); }
+        return;
+      }
       button.disabled = true;
       if (message) { message.textContent = 'Working…'; message.classList.remove('error'); }
       try {
@@ -1027,7 +1140,8 @@ HTML_UI = r"""<!DOCTYPE html>
         let saveResult = null;
         let finalText = '';
         if (command === 'save' || command === 'start' || button.dataset.addonAction) saveResult = await saveAddon(card);
-        if (command === 'start') await request(`/addons/${encodeURIComponent(addonId)}/start`, { method: 'POST', body: '{}' });
+        if (command === 'approve' || command === 'deny') await request(`/addons/${encodeURIComponent(addonId)}/${command}`, { method: 'POST', body: '{}' });
+        else if (command === 'start') await request(`/addons/${encodeURIComponent(addonId)}/start`, { method: 'POST', body: '{}' });
         else if (command === 'stop') await request(`/addons/${encodeURIComponent(addonId)}/stop`, { method: 'POST', body: '{}' });
         else if (button.dataset.addonAction) {
           const action = button.dataset.addonAction;
@@ -1684,13 +1798,25 @@ class RingAPIHandler(BaseHTTPRequestHandler):
         self._send_json(status, payload)
         return True
 
+    def _refuse_foreign_requests(self) -> bool:
+        """Web pages (other origins, rebinding hosts) never reach any route; see rubber_ring/guard.py."""
+        reason = check_request(lambda name: self.headers.get(name, ""), self.server.server_address[1])
+        if reason:
+            self._send_json(403, {"error": reason})
+            return True
+        return False
+
     def do_OPTIONS(self) -> None:  # noqa: N802
+        if self._refuse_foreign_requests():
+            return
         self.send_response(204)
         self.send_header("Allow", "GET, POST, OPTIONS")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
+        if self._refuse_foreign_requests():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
 
@@ -1730,7 +1856,7 @@ class RingAPIHandler(BaseHTTPRequestHandler):
             runtime = self._runtime_state()
             host = getattr(self.server, "addon_host", None)
             self._send_json(200, {
-                "status": "ok", "version": "1.3.0",
+                "status": "ok", "version": "1.3.0", "api_version": ADDON_API_VERSION,
                 "uptime_seconds": round(time.time() - runtime.started, 1) if runtime is not None else 0,
                 "addon_config_dir": str(host.config_dir) if host is not None else "",
             })
@@ -1812,6 +1938,8 @@ class RingAPIHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Not found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        if self._refuse_foreign_requests():
+            return
         path = urlparse(self.path).path
 
         if self._route_addons("POST", urlparse(self.path)):
@@ -2003,6 +2131,8 @@ class RingAPIHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Endpoint not found"})
 
     def do_DELETE(self) -> None:  # noqa: N802
+        if self._refuse_foreign_requests():
+            return
         parsed = urlparse(self.path)
         if parsed.path != "/v1/events":
             self._send_json(404, {"error": "Endpoint not found"})
@@ -2906,6 +3036,7 @@ class RubberRingFollower:
                     "radius": float(particle.radius),
                     "color": color,
                     "opacity": max(0.0, min(1.0, opacity)),
+                    "soft": getattr(particle, "puff", None) is not None,
                 })
             except (AttributeError, TypeError, ValueError):
                 continue
@@ -3557,6 +3688,13 @@ class RubberRingFollower:
 
         title = str(alert.get("title", "Reminder"))[:MAX_ALERT_TITLE_LENGTH]
         time_text = str(alert.get("time", datetime.now().strftime("%H:%M")))
+        accent = str(alert.get("color", "#00FFAA"))
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", accent):
+            accent = "#00FFAA"
+        try:
+            duration_ms = int(max(1.0, min(60.0, float(alert.get("duration", 12)))) * 1000)
+        except (TypeError, ValueError):
+            duration_ms = 12000
         width = min(self._ui(390), max(self._ui(280), self.screen_width - self._ui(40)))
         height = self._ui(112)
         left = max(self._ui(20), self.screen_width - width - self._ui(28))
@@ -3567,16 +3705,16 @@ class RubberRingFollower:
         self.toast_items = [
             self.canvas.create_rectangle(
                 left, top, right, bottom,
-                fill="#101820", outline="#00FFAA", width=self._ui(2),
+                fill="#101820", outline=accent, width=self._ui(2),
             ),
             self.canvas.create_rectangle(
                 left + self._ui(2), top + self._ui(2), left + self._ui(7), bottom - self._ui(2),
-                fill="#00FFAA", outline="",
+                fill=accent, outline="",
             ),
             self.canvas.create_text(
                 left + self._ui(22), top + self._ui(22),
                 text=f"{str(alert.get('label', 'REMINDER'))}  ·  {time_text}",
-                anchor="w", fill="#00FFAA",
+                anchor="w", fill=accent,
                 font=self._ui_font(("Segoe UI", 9, "bold")),
             ),
             self.canvas.create_text(
@@ -3592,7 +3730,7 @@ class RubberRingFollower:
                  (right - self._ui(10), top + self._ui(12)),
                  (left + self._ui(10), bottom - self._ui(12)),
                  (right - self._ui(10), bottom - self._ui(12))],
-                "#00FFAA", count=28, spread=8.0,
+                accent, count=28, spread=8.0,
             )
         sound_name = str(alert.get("sound", "soothing")).strip().lower()
         if sound_name not in SOUND_PRESETS:
@@ -3602,7 +3740,7 @@ class RubberRingFollower:
                 self.sound_player.play(normalize_sound_payload({"preset": sound_name}))
             except ValueError:
                 pass
-        self.toast_after_id = self.root.after(12000, self._clear_alert_toast)
+        self.toast_after_id = self.root.after(duration_ms, self._clear_alert_toast)
 
     def _clear_alert_toast(self) -> None:
         if self.toast_after_id is not None:

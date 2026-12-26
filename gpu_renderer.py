@@ -22,6 +22,11 @@ import random
 import time
 from typing import Any, Callable, Iterable
 
+try:                                    # soft smoke; without it the old fine dust is used
+    from rubber_ring import smoke as _smoke
+except Exception:                       # pragma: no cover - packaging problem, never fatal
+    _smoke = None
+
 
 @dataclass(slots=True)
 class _DustParticle:
@@ -34,6 +39,7 @@ class _DustParticle:
     lifetime: float
     initial_opacity: int
     radius: float
+    puff: Any = None                    # rubber_ring.smoke.SmokePuff for smoke sprites, None for plain dust
 
 
 @dataclass(slots=True)
@@ -72,6 +78,7 @@ class PygletCanvas:
             pyglet.options["dpi_scaling"] = "real"
             from pyglet import gl, shapes
             from pyglet.graphics import Batch
+            from pyglet.sprite import Sprite
             from pyglet.text import Label
             from pyglet.window import Window
         except Exception as exc:  # pragma: no cover - depends on target machine
@@ -84,6 +91,7 @@ class PygletCanvas:
         self._gl = gl
         self._shapes = shapes
         self._label_type = Label
+        self._sprite_class = Sprite
         self.width = int(width)
         self.height = int(height)
         self.ui_scale = max(0.75, min(2.0, float(ui_scale)))
@@ -96,7 +104,9 @@ class PygletCanvas:
         self._particles: list[_DustParticle] = []
         self._particle_rng = random.Random()
         self._last_particle_update = time.perf_counter()
-        self._max_particles = 180
+        self._max_particles = 260
+        self._smoke_images: list[Any] = []
+        self._smoke_clock = 0.0
 
         # An alpha channel is required for a truly transparent desktop overlay.
         try:
@@ -145,6 +155,7 @@ class PygletCanvas:
             self._outline_batch = Batch()
             self._text_batch = Batch()
             self._particle_batch = Batch()
+            self._smoke_images = self._build_smoke_images()
             self.renderer_info = self._read_renderer_info()
             self.renderer_info += f" | UI scale={self.ui_scale:.3f}x"
             self.hwnd = self._find_window_handle(caption)
@@ -329,6 +340,15 @@ class PygletCanvas:
         self.ui_scale = new_scale
         for particle in self._particles:
             particle.radius = max(0.5, particle.radius * ratio)
+            if particle.puff is not None:
+                puff = particle.puff
+                puff.start_radius *= ratio
+                puff.end_radius *= ratio
+                puff.vx *= ratio
+                puff.vy *= ratio
+                puff.turbulence *= ratio
+                puff.buoyancy *= ratio
+                continue
             try:
                 particle.shape.radius = particle.radius
             except Exception:
@@ -370,6 +390,8 @@ class PygletCanvas:
 
         rgb = self._rgba(color)[:3]
         rng = self._particle_rng
+        if self._smoke_images and _smoke is not None:
+            return self._spawn_smoke(anchors, rgb, count, spread)
         created = 0
         for _ in range(count):
             anchor_x, anchor_y = rng.choice(anchors)
@@ -418,6 +440,71 @@ class PygletCanvas:
                     pass
         return created
 
+    def _build_smoke_images(self) -> list[Any]:
+        """Upload the soft puff pictures once. Any failure just means the plain dust is used instead."""
+        if _smoke is None:
+            return []
+        try:
+            from pyglet.image import ImageData
+            size = _smoke.TEXTURE_SIZE
+            textures = []
+            for variant in range(_smoke.TEXTURE_VARIANTS):
+                image = ImageData(size, size, "RGBA", _smoke.build_puff_texture(1000 + variant, size), pitch=size * 4)
+                try:                      # mipmaps keep tiny puffs smooth instead of sparkly
+                    texture = image.get_mipmapped_texture()
+                except Exception:
+                    texture = image.get_texture()
+                texture.anchor_x = size // 2
+                texture.anchor_y = size // 2
+                textures.append(texture)
+            return textures
+        except Exception as error:
+            self._last_frame_error = f"smoke textures unavailable ({error}); using plain dust"
+            return []
+
+    def _spawn_smoke(self, anchors: list[tuple[float, float]], rgb: tuple[int, ...], count: int, spread: float) -> int:
+        """A plume of soft sprites (about half as many puffs as the old dust specks, each much bigger)."""
+        puff_count = max(14, min(90, int(round(count * 2.4))))
+        puffs = _smoke.spawn_puffs(self._particle_rng, anchors, tuple(int(c) for c in rgb[:3]), puff_count, float(spread), self.ui_scale)
+        created = 0
+        for puff in puffs:
+            try:
+                sprite = self._sprite_class(self._smoke_images[puff.variant], x=puff.x, y=self.height - puff.y, batch=self._particle_batch)
+            except Exception:
+                break
+            sprite.opacity = 0                              # waits invisibly until its release time
+            sprite.color = puff.tint
+            sprite.scale = puff.radius / (_smoke.TEXTURE_SIZE / 2)
+            self._particles.append(_DustParticle(
+                shape=sprite, x=puff.x, y=puff.y, velocity_x=puff.vx, velocity_y=puff.vy, age=puff.age,
+                lifetime=puff.lifetime, initial_opacity=int(puff.peak_alpha), radius=puff.radius, puff=puff,
+            ))
+            created += 1
+        overflow = len(self._particles) - self._max_particles
+        if overflow > 0:
+            expired, self._particles = self._particles[:overflow], self._particles[overflow:]
+            for particle in expired:
+                try:
+                    particle.shape.delete()
+                except Exception:
+                    pass
+        return created
+
+    def _advance_smoke(self, particle: _DustParticle, dt: float) -> bool:
+        puff = particle.puff
+        if not _smoke.step_puff(puff, dt, self._smoke_clock):
+            try:
+                particle.shape.delete()
+            except Exception:
+                pass
+            return False
+        sprite = particle.shape
+        particle.x, particle.y, particle.radius = puff.x, puff.y, puff.radius
+        sprite.update(x=puff.x, y=self.height - puff.y, rotation=puff.rotation, scale=puff.radius / (_smoke.TEXTURE_SIZE / 2))
+        sprite.color = puff.tint
+        sprite.opacity = max(0, min(255, int(puff.alpha)))
+        return True
+
     def _advance_dust(self) -> None:
         """Advance and fade GPU particles using elapsed time, not frame count."""
         now = time.perf_counter()
@@ -426,8 +513,13 @@ class PygletCanvas:
         if not self._particles or dt <= 0.0:
             return
 
+        self._smoke_clock += dt
         alive: list[_DustParticle] = []
         for particle in self._particles:
+            if particle.puff is not None:
+                if self._advance_smoke(particle, dt):
+                    alive.append(particle)
+                continue
             particle.age += dt
             progress = particle.age / max(0.001, particle.lifetime)
             if progress >= 1.0:

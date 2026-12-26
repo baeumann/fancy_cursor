@@ -66,6 +66,8 @@ python build_rubber_ring.py --obs-companion
 
 Reminders are **not part of the base app any more**. `RubberRingScheduler` (`scheduler_addon.py`) owns them: its reminder table (title, time, repeat daily / weekdays / one time, date, sound, on/off) appears in the Add-ons section while it runs, and when a reminder is due it asks the platform to show a notification card with `POST /v1/toast`. One-time reminders switch themselves off after they fired. Start it from the panel, or run `python scheduler_addon.py` by hand. Reminders saved by older versions (`alerts.json`) are taken over the first time it starts.
 
+Because a PC is not always on at 08:00, the scheduler **catches up**: a reminder that was missed fires up to *Catch up for (minutes)* later (default 10) and never more than once a day; a reminder you create after its time today is not fired late. The panel buttons **Test** (show a card now) and **Snooze last** (repeat the last reminder after *Snooze minutes*, default 10) are there for checking and for "not now". A toast that could not be shown is retried.
+
 ### Other add-ons
 
 - **Twitch Alerts** — separate Twitch EventSub integration.
@@ -80,6 +82,7 @@ Useful routes for add-on developers:
 
 - `GET /health` — base application health.
 - `GET /addons` — add-on list, contributed settings schema and process state.
+- `GET /addons/{id}/log?lines=200` — the tail of an add-on's log file (the panel's **Log** button; connected programs without a log file get a short explanation).
 - `POST /addons/{id}/config` — save settings contributed by the running add-on.
 - `POST /addons/{id}/start` and `POST /addons/{id}/stop` — start or stop a discovered executable.
 - `POST /addons/{id}/actions/{action}` — execute an action contributed during runtime registration.
@@ -87,7 +90,8 @@ Useful routes for add-on developers:
 - `DELETE /v1/events?source_id={id}` — clear only that source's notifications.
 - `POST /v1/position` — update cursor coordinates and button state.
 - `GET /v1/state`, `GET /v1/profiles`, `GET /v1/diagnostics` — read shared state and diagnostics.
-- `POST /v1/toast` — show a notification card: `{"title": "...", "label": "REMINDER", "time": "12:30", "sound": "chime"}` (only `title` is required; `sound` may be a preset or `none`).
+- `POST /v1/toast` — show a notification card: `{"title": "...", "label": "REMINDER", "time": "12:30", "sound": "chime", "duration": 8, "color": "#FF8800"}` (only `title` is required; `sound` may be a preset or `none`; `duration` is 1-60 seconds, default 12; `color` is the `#RRGGBB` accent, default `#00FFAA`). The card appears in a puff of soft, GPU-style smoke tinted with the accent colour; the OBS Browser Source draws the same puffs as soft gradients.
+- `GET /v1/health` — status, `version`, `api_version` (the add-on API level; add-ons may check it), uptime and `addon_config_dir`.
 - `POST /v1/addons/connect` — connect a running program as an add-on (see below).
 
 The API binds to loopback. Do not expose it to a LAN or the public internet without adding authentication and access controls.
@@ -105,7 +109,15 @@ See [`addons/README.md`](addons/README.md) for the drop-in folder layout, runtim
 
 The base app passes `--api-url`, `--config` and `--log-file` to the discovered executable. It also sets `RUBBER_RING_BASE_URL`, `RUBBER_RING_ADDON_ID`, `RUBBER_RING_ADDON_CONFIG`, `RUBBER_RING_ADDON_REGISTRATION_TOKEN` and `RUBBER_RING_ADDON_REGISTER_URL`. The registration token is unique to the running process; the add-on SDK uses it to send its UI schema to the base app. One-shot actions receive the same launch context plus their action-specific arguments. A program that was not started by Rubber Ring needs none of this: it connects over HTTP, and `GET /v1/health` tells it where the panel keeps its settings file.
 
-The API is for programs on the same PC. It listens on `127.0.0.1` only and does not ask local programs to log in, so every program you run can use it. A live add-on id cannot be taken over by another program without its session token.
+### Who can use the API
+
+The API is for programs on the same PC. It listens on `127.0.0.1` only and local programs do not log in, with these protections:
+
+- **Web pages are refused.** Every request is checked: the `Host` header must be this server's loopback address (this stops DNS-rebinding), a browser `Origin` from another site is refused, and so is `Sec-Fetch-Site: cross-site`. A page open in your browser therefore cannot send events, toasts or add-on commands to Rubber Ring. Programs that do not send browser headers (scripts, `curl`, the add-on SDK) work as before.
+- **A new HTTP add-on has to be allowed once.** A program that connects over HTTP shows up in the Add-ons panel as *waiting for your decision*; until you press **Allow** its settings and controls stay hidden and nothing is shared with it. The decision is remembered per add-on id (**Forget add-on decisions** resets it). Add-ons that Rubber Ring started itself from the `addons` folder are trusted.
+- A live add-on id cannot be taken over by another program without its session token.
+
+Be clear about the limit: this protects against impostors, accidents and web pages. It does **not** protect against malware that already runs as you; such a program can call the same local endpoints (including *Allow*) that the panel uses.
 
 ## Build
 
@@ -144,4 +156,6 @@ python -m pytest -q
 python -m py_compile rubber_ring_web.pyw scheduler_addon.py obs/companion.py build_rubber_ring.py
 ```
 
-Unit tests cover filesystem add-on discovery, runtime registration, HTTP connections (connect, settings push, actions, disconnect, expiry, closing together with Rubber Ring), the `list` setting type, settings redaction and validation, shared runtime, the Reminder Scheduler, OBS Browser Source setup and release validation. A real OBS WebSocket connection and a Windows Nuitka executable build should still be smoke-tested on their target machines before publishing a release.
+The GitHub workflow `tests.yml` runs the suite on Windows, Linux (with a virtual display for the OpenGL tests) and macOS, and builds and runs the C# sample. `tests/test_windows_job.py` only runs on Windows and checks that closing the job object kills an adopted add-on process.
+
+Unit tests cover filesystem add-on discovery, runtime registration, HTTP connections (connect, settings push, actions, disconnect, expiry, closing together with Rubber Ring), the `list` setting type, settings redaction and validation, the Origin/Host guard, the approval flow, toast options, the log endpoint, the smoke effect (texture, flow field, particle life cycle, real OpenGL canvas when a display exists), the sample add-ons (Node.js and plain Python run as real programs, manifests validated against `addons/manifest.schema.json`), shared runtime, the Reminder Scheduler, OBS Browser Source setup and release validation. A real OBS WebSocket connection and a Windows Nuitka executable build should still be smoke-tested on their target machines before publishing a release.

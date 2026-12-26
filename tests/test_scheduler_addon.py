@@ -32,7 +32,7 @@ class SchedulerAddonTests(unittest.TestCase):
             path.write_text(json.dumps({"poll_interval": 100}), encoding="utf-8")
             self.assertEqual(scheduler.load_config(path)["poll_interval"], 10.0)
 
-    def test_due_reminders_fire_once_per_minute_and_respect_repeat(self):
+    def test_due_reminders_fire_once_per_day_and_respect_repeat(self):
         from datetime import datetime
         rows = [
             {"title": "Daily", "time": "08:30", "repeat": "daily", "enabled": True},
@@ -42,15 +42,67 @@ class SchedulerAddonTests(unittest.TestCase):
             {"title": "Off", "time": "08:30", "repeat": "daily", "enabled": False},
             {"title": "Other time", "time": "09:00", "repeat": "daily", "enabled": True},
             {"title": "", "time": "08:30", "repeat": "daily", "enabled": True},
+            {"title": "Broken time", "time": "soon", "repeat": "daily", "enabled": True},
         ]
-        fired = {}
-        friday = datetime(2026, 12, 25, 8, 30, 10)  # a Friday
-        titles = [row["title"] for row in scheduler.due_reminders(rows, friday, fired)]
+        state = scheduler.new_state()
+        scheduler.due_reminders(rows, datetime(2026, 12, 25, 8, 29, 0), state)       # the scheduler already knows them
+        friday = datetime(2026, 12, 25, 8, 30, 10)                                    # a Friday
+        titles = [row["title"] for row in scheduler.due_reminders(rows, friday, state)]
         self.assertEqual(titles, ["Daily", "Weekdays", "Once today"])
-        self.assertEqual(scheduler.due_reminders(rows, friday.replace(second=50), fired), [])
+        self.assertEqual(scheduler.due_reminders(rows, friday.replace(second=50), state), [])
+        scheduler.due_reminders(rows, datetime(2026, 12, 26, 8, 0, 0), state)
         saturday = datetime(2026, 12, 26, 8, 30, 0)
-        titles = [row["title"] for row in scheduler.due_reminders(rows, saturday, fired)]
+        titles = [row["title"] for row in scheduler.due_reminders(rows, saturday, state)]
         self.assertEqual(titles, ["Daily", "Once other day"])
+
+    def test_a_missed_reminder_is_shown_late_but_only_within_the_catch_up_time(self):
+        from datetime import datetime
+        row = {"title": "Lunch", "time": "12:30", "repeat": "daily", "enabled": True}
+        state = scheduler.new_state()
+        scheduler.due_reminders([row], datetime(2026, 12, 25, 12, 0, 0), state, 10)   # known before its time
+        self.assertEqual(scheduler.due_reminders([row], datetime(2026, 12, 25, 12, 40, 59), state, 10), [row])   # PC woke up
+        self.assertEqual(scheduler.due_reminders([row], datetime(2026, 12, 25, 12, 41, 5), state, 10), [])       # only once
+        late = scheduler.new_state()
+        scheduler.due_reminders([row], datetime(2026, 12, 25, 12, 0, 0), late, 10)
+        self.assertEqual(scheduler.due_reminders([row], datetime(2026, 12, 25, 12, 41, 0), late, 10), [])        # too late
+        exact = scheduler.new_state()
+        scheduler.due_reminders([row], datetime(2026, 12, 25, 12, 0, 0), exact, 0)
+        self.assertEqual(scheduler.due_reminders([row], datetime(2026, 12, 25, 12, 31, 0), exact, 0), [])        # catch-up off
+
+    def test_a_reminder_created_after_its_time_is_not_shown_late(self):
+        from datetime import datetime
+        row = {"title": "New", "time": "12:30", "repeat": "daily", "enabled": True}
+        state = scheduler.new_state()
+        self.assertEqual(scheduler.due_reminders([row], datetime(2026, 12, 25, 12, 35, 0), state, 10), [])
+        self.assertEqual(len(scheduler.due_reminders([row], datetime(2026, 12, 26, 12, 30, 5), state, 10)), 1)  # tomorrow it fires
+        fresh = scheduler.new_state()
+        self.assertEqual(len(scheduler.due_reminders([row], datetime(2026, 12, 25, 12, 30, 5), fresh, 10)), 1)  # created for "now"
+
+    def test_deleted_reminders_are_forgotten(self):
+        from datetime import datetime
+        row = {"title": "Gone", "time": "08:00", "repeat": "daily", "enabled": True}
+        state = scheduler.new_state()
+        scheduler.due_reminders([row], datetime(2026, 12, 25, 8, 0, 1), state)
+        self.assertTrue(state["fired"] and state["seen"])
+        scheduler.due_reminders([], datetime(2026, 12, 25, 8, 5, 0), state)
+        self.assertEqual((state["fired"], state["seen"]), ({}, {}))
+
+    def test_snooze_shows_the_last_reminder_again_later(self):
+        from datetime import datetime
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "scheduler.json"
+            config.write_text(json.dumps({"snooze_minutes": 15}), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                scheduler.snooze_last(config)
+            state = scheduler.new_state()
+            state["last"] = {"title": "Stretch", "sound": "chime", "time": "11:00"}
+            scheduler.write_json(scheduler.state_path(config), state)
+            now = datetime(2026, 12, 25, 11, 2, 0)
+            self.assertIn("until 11:17", scheduler.snooze_last(config, now))
+            self.assertEqual(scheduler.take_due_snoozes(scheduler.snooze_path(config), datetime(2026, 12, 25, 11, 10, 0)), [])
+            due = scheduler.take_due_snoozes(scheduler.snooze_path(config), datetime(2026, 12, 25, 11, 17, 0))
+            self.assertEqual([(item["title"], item["sound"]) for item in due], [("Stretch", "chime")])
+            self.assertEqual(scheduler.take_due_snoozes(scheduler.snooze_path(config), datetime(2026, 12, 25, 12, 0, 0)), [])
 
     def test_finished_one_time_reminder_is_switched_off_in_the_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -83,7 +135,7 @@ class SchedulerAddonTests(unittest.TestCase):
     def test_manifest_is_accepted_by_the_platform(self):
         from rubber_ring.addons import AddonHost
         with tempfile.TemporaryDirectory() as tmp:
-            host = AddonHost(Path(tmp) / "addons", Path(tmp) / "config", "http://127.0.0.1:1")
+            host = AddonHost(Path(tmp) / "addons", Path(tmp) / "config", "http://127.0.0.1:1", require_approval=False)
             host.connect_external(scheduler.ADDON_ID, scheduler.ADDON_MANIFEST)
             addon = host.list_addons()["addons"][0]
             self.assertEqual(addon["id"], "scheduler")
@@ -99,6 +151,24 @@ class SchedulerAddonTests(unittest.TestCase):
         with patch.object(scheduler, "request_json", side_effect=fake_request):
             self.assertTrue(scheduler.fire("http://x", row, datetime(2026, 12, 25, 12, 0)))
         self.assertEqual(calls, [("/v1/toast", {"title": "Eat", "label": "REMINDER", "time": "12:00", "sound": "chime"})])
+
+    def test_the_manual_test_and_snooze_buttons_run_as_one_shot_commands(self):
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "scheduler.json"
+            calls = []
+            with patch.object(scheduler, "request_json", side_effect=lambda *a, **k: calls.append(a) or {}):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = scheduler.main(["--test", "--api-url", "http://x", "--config", str(config), "--log-file", str(Path(tmp) / "l.log")])
+                self.assertEqual((code, out.getvalue().strip()), (0, "A test reminder was shown."))
+                self.assertEqual(calls[0][1], "/v1/toast")
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = scheduler.main(["--snooze", "--api-url", "http://x", "--config", str(config), "--log-file", str(Path(tmp) / "l.log")])
+                self.assertEqual(code, 1)
+                self.assertIn("nothing to snooze", out.getvalue())
 
 
 class SchedulerAsARealProgram(unittest.TestCase):

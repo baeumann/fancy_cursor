@@ -9,7 +9,10 @@ Routes (all on the one loopback server)::
 
     GET  /addons                                   list folder add-ons and connected add-ons
     POST /addons/<id>/start | stop | config        control from the web panel
+    POST /addons/<id>/approve | deny               allow or refuse a program that connected over HTTP
+    POST /addons/approvals/reset                   forget those decisions
     POST /addons/<id>/actions/<action>             run an action the add-on contributed
+    GET  /addons/<id>/log?lines=200                the tail of the add-on's log file (panel log viewer)
 
     POST /v1/addons/register                       a process started by the base app announces its controls
     POST /v1/addons/heartbeat                      ... and keeps them alive
@@ -31,11 +34,13 @@ import time
 from typing import Any, Callable
 from urllib.parse import parse_qs
 
-from .addons import AddonConflict, AddonGone, AddonHost
+from .addons import AddonConflict, AddonDenied, AddonGone, AddonHost
 
 TOKEN_HEADER = "X-Rubber-Ring-Addon-Token"
 _ID = r"([a-z0-9][a-z0-9-]{0,63})"
-_CONTROL = re.compile(rf"/addons/{_ID}/(start|stop|config)")
+_CONTROL = re.compile(rf"/addons/{_ID}/(start|stop|config|approve|deny)")
+_RESET = "/addons/approvals/reset"
+_LOG = re.compile(rf"/addons/{_ID}/log")
 _ACTION = re.compile(rf"/addons/{_ID}/actions/([a-z0-9][a-z0-9-]{{0,47}})")
 _SESSION = re.compile(rf"/v1/addons/{_ID}/(poll|results|config|disconnect)")
 
@@ -62,7 +67,8 @@ def route(host: AddonHost | None, runtime: Any, method: str, path: str, query: s
           headers: Callable[[str], str], read_json: Callable[[], Any]) -> "tuple[int, dict[str, Any]] | None":
     """Answer an add-on request, or return None when ``path`` is not one of ours."""
     control, action, session = _CONTROL.fullmatch(path), _ACTION.fullmatch(path), _SESSION.fullmatch(path)
-    is_ours = (path == "/addons" or path.startswith("/v1/addons/") or bool(control or action))
+    log = _LOG.fullmatch(path)
+    is_ours = (path in ("/addons", _RESET) or path.startswith("/v1/addons/") or bool(control or action or log))
     if not is_ours:
         return None
     if host is None:
@@ -75,6 +81,13 @@ def route(host: AddonHost | None, runtime: Any, method: str, path: str, query: s
                 with runtime.lock:
                     integrations = dict(runtime.integrations)
             return 200, host.list_addons(integrations)
+
+        if method == "GET" and log:
+            lines = parse_qs(query).get("lines", ["200"])[0]
+            try:
+                return 200, host.read_log(log.group(1), int(lines) if lines.isdigit() else 200)
+            except KeyError:
+                return 404, {"error": f"Unknown add-on '{log.group(1)}'."}
 
         if method == "POST" and path == "/v1/addons/register":
             payload = _object(read_json())
@@ -91,7 +104,7 @@ def route(host: AddonHost | None, runtime: Any, method: str, path: str, query: s
             payload = _object(read_json())
             addon_id = str(payload.get("addon_id", ""))
             result = host.connect_external(addon_id, payload.get("manifest"), token)
-            _mark(runtime, addon_id, "registered")
+            _mark(runtime, addon_id, "registered" if result.get("approval") == "approved" else "waiting-approval")
             return 200, result
 
         if session:
@@ -115,11 +128,18 @@ def route(host: AddonHost | None, runtime: Any, method: str, path: str, query: s
                 return 200, result
             return 405, {"error": "Method not allowed."}
 
+        if method == "POST" and path == _RESET:
+            return 200, {"reset": True, **host.reset_approvals()}
+
         if method == "POST" and control:
             addon_id, operation = control.groups()
             payload = read_json() if _has_body(headers) else {}
             if operation == "start":
                 return 202, {"started": True, **host.start(addon_id)}
+            if operation in ("approve", "deny"):
+                result = host.decide(addon_id, operation == "approve")
+                _mark(runtime, addon_id, "registered") if operation == "approve" else _forget_if_gone(runtime, addon_id, host)
+                return 200, result
             if operation == "stop":
                 result = host.stop(addon_id)
                 _forget_if_gone(runtime, addon_id, host)
@@ -135,6 +155,8 @@ def route(host: AddonHost | None, runtime: Any, method: str, path: str, query: s
         return 409, {"error": str(error)}
     except AddonGone as error:
         return 410, {"error": str(error)}
+    except AddonDenied as error:
+        return 403, {"error": str(error), "denied": True}
     except PermissionError as error:
         return 403, {"error": str(error)}
     except TimeoutError as error:

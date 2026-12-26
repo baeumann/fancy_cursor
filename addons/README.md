@@ -82,15 +82,23 @@ Action buttons are likewise supplied by the add-on in its registration schema. T
 
 All calls go to the Rubber Ring API (default `http://127.0.0.1:8765`) with JSON bodies. After connecting, send the returned token in the header `X-Rubber-Ring-Addon-Token`.
 
-1. `POST /v1/addons/connect` with `{"addon_id": "my-addon", "manifest": {...same schema as above...}}`. The reply contains `token`, `config` (the saved settings, secrets included), `config_path`, `poll_wait_seconds` and `timeout_seconds`. The id must be 1-64 characters (`a-z`, `0-9`, `-`). While an id is connected nobody else can take it (`409`); a restarted program may reconnect as soon as the old connection timed out.
+1. `POST /v1/addons/connect` with `{"addon_id": "my-addon", "manifest": {...same schema as above...}}`. The reply contains `token`, `approval` (`approved` or `pending`), `api_version`, `config` (the saved settings, secrets included; empty while pending), `config_path`, `poll_wait_seconds` and `timeout_seconds`. The id must be 1-64 characters (`a-z`, `0-9`, `-`). While an id is connected nobody else can take it (`409`); a restarted program may reconnect as soon as the old connection timed out.
 2. Repeat `GET /v1/addons/<id>/poll?wait=10` (long poll). It returns `{"messages": [...]}` and doubles as the keep-alive: **if you stop polling for 20 seconds the add-on disappears from the panel.** Message types:
    - `{"type": "config", "config": {...}}` the user saved new settings.
    - `{"type": "action", "request_id": "...", "action": "id", "args": [...]}` a button was pressed. Answer with `POST /v1/addons/<id>/results` and `{"request_id": "...", "ok": true, "output": "text shown in the panel"}` within 30 seconds. The `args` are handed to you; Rubber Ring never runs them.
+   - `{"type": "approved", "config": {...}}` the user pressed **Allow** (see below); your settings are now shared.
+   - `{"type": "denied"}` the user pressed **Deny**. Stop; connecting again is answered with `403` and `denied: true`.
    - `{"type": "disconnect"}` the user pressed Disconnect. Do not reconnect.
    - `{"type": "shutdown"}` Rubber Ring is quitting. Exit.
 3. `GET /v1/addons/<id>/config` re-reads the settings; `POST /v1/addons/<id>/disconnect` leaves the panel.
 
-Status codes: `400` invalid id or schema, `403` wrong token, `409` id already connected, `410` your session is gone (Rubber Ring restarted or you timed out: connect again), `504` the action was not answered in time.
+**Approval.** The first time a program connects under an id, the panel shows *waiting for your decision* with **Allow** / **Deny**. Until then the program is connected (keep polling) but its settings, controls and config stay hidden and saving or actions are refused with `403`. The answer is remembered per id; **Forget add-on decisions** in the panel resets it. Add-ons that Rubber Ring launched from the `addons` folder are trusted and skip this.
+
+**Browser requests are refused.** The server rejects requests whose `Host` is not its own loopback address, whose `Origin` is another site, or with `Sec-Fetch-Site: cross-site`. Native programs and scripts are not affected; do not send an `Origin` header yourself.
+
+**Version.** `GET /v1/health` and the connect reply carry `api_version` (currently `1`). It only changes for breaking changes, so a program can check `api_version >= 1` and tell the user to update Rubber Ring if it is missing or lower.
+
+Status codes: `400` invalid id or schema, `403` wrong token, denied, or request from a web page, `409` id already connected, `410` your session is gone (Rubber Ring restarted or you timed out: connect again), `504` the action was not answered in time.
 
 ```bash
 curl -s -X POST http://127.0.0.1:8765/v1/addons/connect -H "Content-Type: application/json" \
@@ -100,7 +108,14 @@ curl -s -H "X-Rubber-Ring-Addon-Token: <token>" "http://127.0.0.1:8765/v1/addons
 
 **Closing together with Rubber Ring.** When Rubber Ring quits it sends `shutdown` to every connected program and stops the folder add-ons it launched. A program that was connected and then cannot reach Rubber Ring for 20 seconds (it crashed) should exit as well; `connect_addon` does both by default (`on_shutdown=` lets the program stop cleanly, `exit_with_base=False` is for a service that must outlive Rubber Ring). If Rubber Ring is not running yet when the program starts, the program just waits and connects later.
 
-The API listens on `127.0.0.1` only and trusts programs on the same PC, like `/v1/events`. Do not expose it to a network.
+The API listens on `127.0.0.1` only and trusts programs on the same PC once they were allowed. Approval protects against impostors, mistakes and web pages, not against malware that already runs as you. Do not expose it to a network.
+
+### Samples and schema
+
+- `examples/addons/python/hello_http.py` (standard library only), `examples/addons/node/hello-addon.mjs` (Node 18+) and `examples/addons/csharp/` (.NET 8; `dotnet run`) are complete add-ons: connect, wait for approval, settings, an action button, `disconnect`/`shutdown`/base-gone handling. The C# sample is compiled and run only by the `tests.yml` workflow; it was not run where this version was written.
+- `addons/manifest.schema.json` is a JSON Schema (2020-12) of the manifest, for editors and for validating a manifest in tests (`"$schema": "./manifest.schema.json"`).
+
+The panel's **Log** button shows the last lines of the add-on's log file (`GET /addons/<id>/log`); a program that connected over HTTP has no file there and keeps its own logs. Edits you have typed into an add-on's settings are kept when the panel redraws (for example because another add-on connected) until you press Save.
 
 ## Shared API
 
@@ -111,7 +126,7 @@ Add-ons use the main application's single loopback API. They must not start anot
 - `GET /v1/diagnostics`
 - `POST /v1/events`
 - `POST /chat`
-- `POST /v1/toast` (a notification card with an optional sound; use it for reminders, alarms and similar)
+- `POST /v1/toast` (a notification card with an optional sound, `duration` 1-60 s and `color` `#RRGGBB`; use it for reminders, alarms and similar)
 
 Use a stable `source_id` when publishing notifications so an add-on can clear only its own events.
 

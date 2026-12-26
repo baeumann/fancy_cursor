@@ -29,7 +29,18 @@ LIST_MANIFEST = {
 class ToastTests(unittest.TestCase):
     def test_defaults_are_filled_in(self):
         toast = normalize_toast({"title": "  Stretch  "}, SOUNDS, now=datetime(2026, 12, 25, 9, 5))
-        self.assertEqual(toast, {"title": "Stretch", "label": "NOTIFICATION", "time": "09:05", "sound": "soothing"})
+        self.assertEqual(toast, {"title": "Stretch", "label": "NOTIFICATION", "time": "09:05", "sound": "soothing",
+                                 "duration": 12.0, "color": "#00FFAA"})
+
+    def test_duration_and_colour_are_validated_and_normalised(self):
+        toast = normalize_toast({"title": "x", "duration": "5.5", "color": "#ff8800"}, SOUNDS)
+        self.assertEqual((toast["duration"], toast["color"]), (5.5, "#FF8800"))
+        for edge in (1, 60):
+            self.assertEqual(normalize_toast({"title": "x", "duration": edge}, SOUNDS)["duration"], float(edge))
+        for payload in ({"duration": 0.5}, {"duration": 61}, {"duration": "soon"}, {"duration": True},
+                        {"color": "red"}, {"color": "#fff"}, {"color": "#GGGGGG"}):
+            with self.assertRaises(ValueError, msg=str(payload)):
+                normalize_toast({"title": "x", **payload}, SOUNDS)
 
     def test_label_is_upper_cased_and_trimmed_and_sound_none_is_allowed(self):
         toast = normalize_toast({"title": "x", "label": "reminder " + "y" * 40, "time": "23:59", "sound": "NONE"}, SOUNDS)
