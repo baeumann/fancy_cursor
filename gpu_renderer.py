@@ -441,7 +441,10 @@ class PygletCanvas:
         return created
 
     def _build_smoke_images(self) -> list[Any]:
-        """Upload the soft puff pictures once. Any failure just means the plain dust is used instead."""
+        """Upload cached high-resolution puff textures with linear/mipmap filtering.
+
+        Any texture or OpenGL setup failure falls back to the existing fine dust effect.
+        """
         if _smoke is None:
             return []
         try:
@@ -450,10 +453,19 @@ class PygletCanvas:
             textures = []
             for variant in range(_smoke.TEXTURE_VARIANTS):
                 image = ImageData(size, size, "RGBA", _smoke.build_puff_texture(1000 + variant, size), pitch=size * 4)
-                try:                      # mipmaps keep tiny puffs smooth instead of sparkly
+                try:                      # mipmaps keep scaled puffs smooth at every size
                     texture = image.get_mipmapped_texture()
+                    min_filter = gl.GL_LINEAR_MIPMAP_LINEAR
                 except Exception:
                     texture = image.get_texture()
+                    min_filter = gl.GL_LINEAR
+                # Be explicit: smoke is enlarged, rotated and reduced as it billows.
+                # Linear sampling avoids the square texel edges that look pixel-art-like.
+                texture.bind()
+                gl.glTexParameteri(texture.target, gl.GL_TEXTURE_MIN_FILTER, min_filter)
+                gl.glTexParameteri(texture.target, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR)
+                gl.glTexParameteri(texture.target, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE)
+                gl.glTexParameteri(texture.target, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)
                 texture.anchor_x = size // 2
                 texture.anchor_y = size // 2
                 textures.append(texture)
@@ -463,7 +475,7 @@ class PygletCanvas:
             return []
 
     def _spawn_smoke(self, anchors: list[tuple[float, float]], rgb: tuple[int, ...], count: int, spread: float) -> int:
-        """A plume of soft sprites (about half as many puffs as the old dust specks, each much bigger)."""
+        """A plume of high-resolution, softly filtered smoke sprites."""
         puff_count = max(14, min(90, int(round(count * 2.4))))
         puffs = _smoke.spawn_puffs(self._particle_rng, anchors, tuple(int(c) for c in rgb[:3]), puff_count, float(spread), self.ui_scale)
         created = 0

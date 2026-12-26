@@ -1,28 +1,28 @@
-"""Soft, drifting smoke for the GPU overlay.
+"""High-resolution, soft drifting smoke for the GPU overlay.
 
-Everything here is plain Python (no OpenGL), so it can be tested anywhere; ``gpu_renderer`` only
-uploads the puff textures and moves one sprite per puff.
+Texture generation is pure Python so the effect remains optional and testable without
+OpenGL. The renderer uploads a small set of cached, mipmapped RGBA puff textures and
+moves one sprite per puff.
 
-How it gets its look:
-
-* **Textures:** a few soft puff pictures with domain-warped, multi-octave noise inside a smooth
-  falloff, shaded lighter on one side so each puff reads as a little volume instead of a flat disc.
-* **Motion:** every puff rises on its own buoyancy and is pushed around by a divergence-free
-  (curl) flow field, the usual trick that makes GPU smoke swirl instead of jitter. Turbulence grows
-  as the smoke ages.
-* **Life:** puffs start small, billow outwards, fade in quickly and dissolve slowly; the colour
-  starts bright and cools to a deeper, greyer tone. A burst is released over a fraction of a second
-  (a plume), mixing big slow *billows* with small fast *wisps*.
+The texture uses broad, smoothly interpolated noise with restrained fine detail. This
+keeps the smoke billowy when enlarged on high-DPI displays instead of exposing the
+coarse cells that can make it look like pixel art. Mipmaps and linear filtering in the
+GPU renderer keep the same texture smooth while it shrinks and rotates.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import random
 from dataclasses import dataclass, field
 
-TEXTURE_SIZE = 64
-TEXTURE_VARIANTS = 5
-_COOL = (70, 80, 96)          # the grey-blue smoke cools towards (mixed with the burst colour)
+# Puffs can grow to well over 100 screen pixels on scaled displays. 64px textures were
+# being enlarged too aggressively, exposing their noise cells. 256px keeps enough
+# source detail for large puffs while remaining inexpensive to upload (8 textures ~= 2 MB).
+TEXTURE_SIZE = 256
+TEXTURE_VARIANTS = 8
+_COOL = (70, 80, 96)  # smoke cools towards a muted blue-grey over its lifetime
+_NOISE_LEVELS = (3, 5, 9, 17, 31, 57)
 
 
 def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
@@ -30,26 +30,44 @@ def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
 
 
 def smoothstep(edge0: float, edge1: float, x: float) -> float:
+    if edge1 <= edge0:
+        return 1.0 if x >= edge1 else 0.0
     t = _clamp((x - edge0) / (edge1 - edge0))
     return t * t * (3.0 - 2.0 * t)
 
 
+def _fade(value: float) -> float:
+    """Quintic interpolation has zero first and second derivatives at lattice points."""
+    return value * value * value * (value * (value * 6.0 - 15.0) + 10.0)
+
+
 # -- textures ------------------------------------------------------------------
 
+@lru_cache(maxsize=TEXTURE_VARIANTS + 8)
 def build_puff_texture(seed: int, size: int = TEXTURE_SIZE) -> bytes:
-    """One soft puff as ``size x size`` RGBA bytes (straight alpha, near-white so it can be tinted)."""
-    rng = random.Random(seed)
-    lattices = {cells: [[rng.random() for _ in range(cells + 2)] for _ in range(cells + 2)] for cells in (3, 5, 9, 14)}
+    """Build a deterministic, high-resolution RGBA smoke puff texture.
+
+    RGB stays near white so the GPU sprite can tint it per puff. Alpha is deliberately
+    translucent and feathered; it never relies on a hard-edged circular silhouette.
+    """
+    size = max(32, int(size))
+    rng = random.Random(int(seed))
+    lattices = {
+        cells: [[rng.random() for _ in range(cells + 2)] for _ in range(cells + 2)]
+        for cells in _NOISE_LEVELS
+    }
 
     def noise(u: float, v: float, cells: int) -> float:
-        gx, gy = _clamp(u, 0.0, 0.9999) * cells, _clamp(v, 0.0, 0.9999) * cells     # clamped, not wrapped: no seams
+        # The coordinates are clamped, not wrapped. The final radial mask is zero at the
+        # outside edge, so no tiled boundary can become visible in the sprite.
+        gx = _clamp(u, 0.0, 0.999999) * cells
+        gy = _clamp(v, 0.0, 0.999999) * cells
         ix, iy = int(gx), int(gy)
-        fx, fy = gx - ix, gy - iy
-        sx, sy = fx * fx * (3 - 2 * fx), fy * fy * (3 - 2 * fy)
+        fx, fy = _fade(gx - ix), _fade(gy - iy)
         lattice = lattices[cells]
-        top = lattice[iy][ix] + (lattice[iy][ix + 1] - lattice[iy][ix]) * sx
-        bottom = lattice[iy + 1][ix] + (lattice[iy + 1][ix + 1] - lattice[iy + 1][ix]) * sx
-        return top + (bottom - top) * sy
+        top = lattice[iy][ix] + (lattice[iy][ix + 1] - lattice[iy][ix]) * fx
+        bottom = lattice[iy + 1][ix] + (lattice[iy + 1][ix + 1] - lattice[iy + 1][ix]) * fx
+        return top + (bottom - top) * fy
 
     data = bytearray(size * size * 4)
     for j in range(size):
@@ -58,40 +76,69 @@ def build_puff_texture(seed: int, size: int = TEXTURE_SIZE) -> bytes:
         for i in range(size):
             u = (i + 0.5) / size
             x = u * 2.0 - 1.0
-            radius = math.hypot(x, y)
+            radius = math.hypot(x * 0.96, y * 1.04)
             offset = (j * size + i) * 4
             if radius >= 1.0:
+                # Transparent pixels keep the same light RGB to avoid dark fringes with
+                # straight-alpha blending during rotation and linear texture filtering.
                 data[offset:offset + 4] = b"\xff\xff\xff\x00"
                 continue
-            # domain warp first: the swirl is what makes it look like billowing smoke
-            warped_u = u + 0.24 * (noise(v, u, 3) - 0.5)
-            warped_v = v + 0.24 * (noise(u + 0.37, v + 0.71, 3) - 0.5)
-            billow = 0.65 * noise(warped_u, warped_v, 3) + 0.35 * noise(warped_u, warped_v, 5)
-            # ridged noise gives thin darker/lighter veins, like the folds inside real smoke
-            vein = 1.0 - abs(2.0 * noise(warped_u + 0.2, warped_v + 0.5, 9) - 1.0)
-            fine = noise(warped_u, warped_v, 14)
-            detail = _clamp(0.68 * billow + 0.20 * vein + 0.12 * fine)
-            falloff = 1.0 - smoothstep(0.0, 1.0, radius)
-            alpha = _clamp(falloff ** 1.25 * (0.10 + 1.45 * detail ** 1.6))
-            light = _clamp(0.5 - 0.32 * x - 0.32 * y)
-            shade = 0.82 + 0.18 * (0.55 * light + 0.45 * detail)
+
+            # Two low-frequency warp fields bend the cloud into irregular billows.
+            warp_x = u + 0.19 * (noise(v + 0.17, u + 0.31, 3) - 0.5)
+            warp_x += 0.055 * (noise(u + 0.4, v + 0.8, 9) - 0.5)
+            warp_y = v + 0.19 * (noise(u + 0.63, v + 0.11, 3) - 0.5)
+            warp_y += 0.055 * (noise(v + 0.2, u + 0.6, 9) - 0.5)
+
+            broad = noise(warp_x, warp_y, 3)
+            medium = noise(warp_x, warp_y, 5)
+            billow = noise(warp_x, warp_y, 9)
+            folds = noise(warp_x + 0.13, warp_y - 0.21, 17)
+            fine = noise(warp_x - 0.19, warp_y + 0.07, 31)
+            wisps = noise(warp_x + 0.27, warp_y + 0.43, 57)
+
+            # Mostly broad volume, with restrained high-frequency detail. The earlier
+            # texture gave fine noise too much weight, creating visible block-like cells.
+            density = (
+                0.37 * broad
+                + 0.27 * medium
+                + 0.19 * billow
+                + 0.10 * folds
+                + 0.05 * fine
+                + 0.02 * wisps
+            )
+            density = smoothstep(0.20, 0.82, density)
+
+            # A subtly uneven silhouette makes neighbouring puffs blend like smoke
+            # instead of reading as identical round sprites. The outer rim still fades
+            # completely before the edge of the texture.
+            edge_noise = 0.65 * broad + 0.25 * medium + 0.10 * billow
+            boundary = 0.80 + 0.08 * edge_noise
+            normalized_radius = radius / max(0.1, boundary)
+            falloff = 1.0 - smoothstep(0.58, 1.12, normalized_radius)
+            alpha = _clamp((falloff ** 1.45) * (0.16 + 0.76 * density))
+
+            # Gentle directional shading adds volume without a harsh bright/dark split.
+            light = _clamp(0.52 - 0.20 * x - 0.24 * y)
+            shade = 0.78 + 0.22 * (0.58 * light + 0.42 * density)
             level = int(255 * _clamp(shade))
-            data[offset:offset + 4] = bytes((level, level, level, int(255 * alpha)))
+            alpha_byte = int(255 * alpha)
+            data[offset:offset + 4] = bytes((level, level, level, alpha_byte))
+
     return bytes(data)
 
 
 # -- the flow field ----------------------------------------------------------------
 
 def smoke_flow(x: float, y: float, t: float, phase: tuple[float, float, float, float]) -> tuple[float, float]:
-    """Velocity of a divergence-free swirling flow (the curl of a stream function), about +-1 in each axis."""
+    """Velocity of a divergence-free swirling flow (the curl of a stream function)."""
     p1, p2, p3, p4 = phase
     k1, k2 = 0.045, 0.11
     a1, b1 = k1 * x + 0.9 * t + p1, 0.8 * k1 * y - 0.7 * t + p2
     a2, b2 = k2 * x - 1.3 * t + p3, 1.2 * k2 * y + 0.8 * t + p4
-    # psi = sin(a1) cos(b1) + 0.5 sin(a2) cos(b2);  u = dpsi/dy, v = -dpsi/dx
     u = -math.sin(a1) * math.sin(b1) * 0.8 * k1 - 0.5 * math.sin(a2) * math.sin(b2) * 1.2 * k2
     v = -(math.cos(a1) * math.cos(b1) * k1 + 0.5 * math.cos(a2) * math.cos(b2) * k2)
-    return u / (0.8 * k1 + 0.6 * k2) * 1.0, v / (k1 + 0.5 * k2) * 1.0
+    return u / (0.8 * k1 + 0.6 * k2), v / (k1 + 0.5 * k2)
 
 
 # -- puffs -------------------------------------------------------------------------
@@ -106,10 +153,10 @@ class SmokePuff:
     lifetime: float
     start_radius: float
     end_radius: float
-    peak_alpha: float           # 0..255 at the brightest moment (overlapping puffs add up)
-    turbulence: float           # how strongly the flow pushes it (px/s)
-    buoyancy: float             # upward acceleration (px/s^2)
-    spin: float                 # degrees per second
+    peak_alpha: float
+    turbulence: float
+    buoyancy: float
+    spin: float
     variant: int
     phase: tuple[float, float, float, float]
     tint_from: tuple[int, int, int]
@@ -130,7 +177,7 @@ def _mix(first: tuple[int, int, int], second: tuple[int, int, int], amount: floa
 
 def spawn_puffs(rng: random.Random, anchors: list[tuple[float, float]], rgb: tuple[int, int, int],
                 count: int, spread: float, ui_scale: float = 1.0) -> list[SmokePuff]:
-    """A burst of puffs around the anchor points: roughly 60 % slow billows and 40 % quick wisps."""
+    """Release a plume of smaller, softer billows mixed with quicker wisps."""
     tint_from = _mix(rgb, (255, 255, 255), 0.38)
     tint_to = _mix(rgb, _COOL, 0.55)
     puffs = []
@@ -139,8 +186,8 @@ def spawn_puffs(rng: random.Random, anchors: list[tuple[float, float]], rgb: tup
         anchor_x, anchor_y = rng.choice(anchors)
         angle = rng.uniform(0.0, math.tau)
         offset = rng.uniform(0.5, max(0.5, spread)) * ui_scale
-        speed = rng.uniform(14.0, 46.0) if wisp else rng.uniform(6.0, 22.0)
-        start = rng.uniform(5.0, 8.0) if wisp else rng.uniform(10.0, 16.0)
+        speed = rng.uniform(14.0, 42.0) if wisp else rng.uniform(6.0, 19.0)
+        start = rng.uniform(4.5, 6.5) if wisp else rng.uniform(7.0, 11.5)
         puffs.append(SmokePuff(
             x=anchor_x + math.cos(angle) * offset,
             y=anchor_y + math.sin(angle) * offset,
@@ -149,9 +196,9 @@ def spawn_puffs(rng: random.Random, anchors: list[tuple[float, float]], rgb: tup
             age=-rng.uniform(0.0, 0.35 if wisp else 0.5),
             lifetime=rng.uniform(0.9, 1.5) if wisp else rng.uniform(1.4, 2.2),
             start_radius=start * ui_scale,
-            end_radius=start * (rng.uniform(2.0, 2.8) if wisp else rng.uniform(2.6, 3.8)) * ui_scale,
-            peak_alpha=rng.uniform(190, 255) if wisp else rng.uniform(135, 210),
-            turbulence=(rng.uniform(26, 48) if wisp else rng.uniform(16, 32)) * ui_scale,
+            end_radius=start * (rng.uniform(1.9, 2.5) if wisp else rng.uniform(2.2, 3.0)) * ui_scale,
+            peak_alpha=rng.uniform(150, 210) if wisp else rng.uniform(115, 175),
+            turbulence=(rng.uniform(22, 38) if wisp else rng.uniform(14, 27)) * ui_scale,
             buoyancy=rng.uniform(34, 62) * ui_scale,
             spin=rng.uniform(-60, 60) if wisp else rng.uniform(-25, 25),
             variant=rng.randrange(TEXTURE_VARIANTS),
@@ -164,7 +211,7 @@ def spawn_puffs(rng: random.Random, anchors: list[tuple[float, float]], rgb: tup
 
 
 def step_puff(puff: SmokePuff, dt: float, clock: float) -> bool:
-    """Advance one puff by ``dt`` seconds (``clock`` drives the flow). False once it has dissolved."""
+    """Advance one puff by ``dt`` seconds. False once it has dissolved."""
     puff.age += dt
     if puff.age < 0.0:
         puff.alpha = 0.0
@@ -176,7 +223,7 @@ def step_puff(puff: SmokePuff, dt: float, clock: float) -> bool:
     puff.vx *= drag
     puff.vy = puff.vy * drag - puff.buoyancy * dt
     flow_x, flow_y = smoke_flow(puff.x, puff.y, clock, puff.phase)
-    swirl = puff.turbulence * (0.35 + 0.65 * smoothstep(0.0, 0.6, progress))     # older smoke is more turbulent
+    swirl = puff.turbulence * (0.35 + 0.65 * smoothstep(0.0, 0.6, progress))
     puff.x += (puff.vx + flow_x * swirl) * dt
     puff.y += (puff.vy + flow_y * swirl) * dt
     puff.rotation += puff.spin * dt

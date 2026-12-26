@@ -43,6 +43,8 @@ The companion listens for OBS WebSocket v5 events and posts notifications to the
 
 #### Optional: OBS Window Capture of the desktop overlay
 
+The desktop OpenGL/Pyglet smoke effect uses 256×256 multi-scale noise textures, softer smaller puffs and linear/mipmap filtering to avoid blocky particle edges on high-DPI displays. The smoke textures are generated in pure Python, cached by seed and uploaded once per renderer. The original fine-dust fallback remains available if the optional GPU renderer or smoke texture setup is unavailable.
+
 The desktop OpenGL/Pyglet backend requests an 8-bit alpha framebuffer and clears it to transparent. You can try capturing its window directly in OBS on Windows: add **Window Capture**, select `Rubber Ring Follower GPU Overlay`, choose **Modern (WGC)** or **Automatic**, enable **Allow Transparency**, and enable **Premultiplied Alpha**. If the edges look dark or fringed, toggle Premultiplied Alpha and compare. Disable **Capture Cursor** if OBS adds an unwanted system pointer.
 
 This route is hardware/capture-method dependent and is not guaranteed for every GPU/driver. It only applies when Rubber Ring is using the Pyglet/OpenGL renderer. The Tk fallback uses the Windows transparent-colour key and cannot provide equivalent per-pixel alpha. For predictable results, use the Browser Source above: OBS documents Browser Source as available on Windows, macOS and Linux, with transparent background CSS by default. See the [OBS Browser Source guide](https://obsproject.com/kb/browser-source) and [Window Capture guide](https://obsproject.com/kb/window-capture-sources).

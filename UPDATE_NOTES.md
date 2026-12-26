@@ -1,3 +1,16 @@
+# Rubber Ring Follower – smoother high-resolution smoke
+
+- Increased smoke puff textures from 64×64 to 256×256 and expanded the deterministic texture set to eight variants. Large puffs no longer have to upscale a small, coarse texture on high-DPI displays.
+- Reworked the texture field to use quintic value-noise interpolation, broad billow layers and restrained fine detail. The edge silhouette is softly irregular and fully feathered rather than reading as a hard circular sprite.
+- Reduced puff growth and peak opacity so overlapping particles form softer wisps and billows instead of chunky, opaque clumps.
+- Explicitly configured linear magnification and mipmapped linear minification in the OpenGL renderer. Clamp-to-edge sampling avoids texture-border artifacts when sprites rotate.
+- Texture bytes are cached by seed and size, so opening another renderer does not regenerate the same smoke images.
+- Added regression tests for texture resolution and the range of generated alpha values.
+
+The smoke implementation remains optional and pure Python; the existing fine-dust fallback is unchanged. The actual Pyglet/OpenGL visual test requires a desktop display and pyglet 2.1, so it must also be checked on the target Windows machine.
+
+---
+
 # Rubber Ring Follower – safer add-on API, scheduler catch-up, samples, GPU-style smoke
 
 ## Security

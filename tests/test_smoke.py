@@ -16,6 +16,16 @@ PHASE = (0.3, 1.1, 2.0, 0.7)
 
 
 class TextureTests(unittest.TestCase):
+    def test_smoke_texture_has_enough_resolution_for_large_scaled_puffs(self):
+        self.assertGreaterEqual(smoke.TEXTURE_SIZE, 256)
+        self.assertGreaterEqual(smoke.TEXTURE_VARIANTS, 6)
+
+    def test_smoke_alpha_is_not_reduced_to_coarse_pixel_steps(self):
+        data = smoke.build_puff_texture(2048)
+        alpha_values = {data[index + 3] for index in range(0, len(data), 4)}
+        # Smooth noise and feathered edges should produce a broad range of alpha values.
+        self.assertGreater(len(alpha_values), 100)
+
     def test_a_puff_is_soft_opaque_in_the_middle_and_empty_at_the_edge(self):
         size = smoke.TEXTURE_SIZE
         data = smoke.build_puff_texture(1001)               # one of the textures the renderer uses
