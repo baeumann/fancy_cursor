@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "4.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+# One place for dependency versions.  Crates use `foo = { workspace = true }`.
+# Add what you need here (append only), keep the list small: every crate costs build time in CI.
+[workspace.dependencies]
+rr-core = { path = "crates/rr-core" }
+rr-sdk = { path = "crates/rr-sdk" }
+rr-render = { path = "crates/rr-render" }
+rr-twitch = { path = "crates/rr-twitch" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+ureq = { version = "3", features = ["json"] }
+tungstenite = { version = "0.27", features = ["rustls-tls-webpki-roots"] }
+sha2 = "0.10"
+sha1 = "0.10"
+base64 = "0.22"
+tiny-skia = "0.11"
+cpal = "0.15"
+rustfft = "6"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tower = { version = "0.5", features = ["util"] }
+fontdue = { version = "0.9", default-features = false }
+png = "0.17"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 1

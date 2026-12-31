@@ -79,12 +79,20 @@
             "date"
           ]
         },
-        "default": {},
+        "default": {
+          "type": [
+            "string",
+            "number",
+            "boolean"
+          ]
+        },
         "options": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/option"
-          }
+          },
+          "minItems": 1,
+          "maxItems": 50
         },
         "max_length": {
           "type": "integer",
@@ -98,8 +106,27 @@
         },
         "placeholder": {
           "type": "string"
+        },
+        "step": {
+          "type": "number"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "select"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "options"
+            ]
+          }
+        }
+      ]
     },
     "setting": {
       "type": "object",
@@ -155,7 +182,9 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/option"
-          }
+          },
+          "minItems": 1,
+          "maxItems": 50
         },
         "columns": {
           "type": "array",

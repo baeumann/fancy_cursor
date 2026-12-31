@@ -1,7 +1,7 @@
-__pycache__/
-*.py[cod]
-.venv/
-.pytest_cache/
-build/
-dist/
-*.spec
+target/
+/dist/
+*.log
+.env
+# Twitch credentials and tokens must never be committed.
+twitch_config.json
+*_token.json

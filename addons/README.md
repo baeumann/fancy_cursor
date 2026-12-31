@@ -16,7 +16,6 @@ RubberRingFollower.exe
 addons/
   obs-companion/
     RubberRingOBSCompanion.exe
-    obsws_python.dll        # example dependency; not launched by itself
   scheduler/
     RubberRingScheduler.exe
   my-addon/
@@ -24,7 +23,7 @@ addons/
     helper.dll
 ```
 
-A `.exe` (Windows) or executable `.bin` (macOS/Linux) is shown as a discovered add-on file with a generic Start button. `.dll`, `.so`, and `.dylib` files in the same folder are shown as part of that add-on package and are available as normal native dependencies when the executable starts. A native-only library needs a small executable host or a defined native plug-in ABI; Rubber Ring will not blindly load arbitrary DLLs into the base process. There is no built-in list of OBS, Twitch, Scheduler or other plug-ins.
+A `.exe` (Windows) or an executable file without extension or with `.bin` (macOS/Linux) is shown as a discovered add-on file with a generic Start button. `.dll`, `.so`, and `.dylib` files in the same folder are shown as part of that add-on package and are available as normal native dependencies when the executable starts. A native-only library needs a small executable host or a defined native plug-in ABI; Rubber Ring will not blindly load arbitrary DLLs into the base process. There is no built-in list of OBS, Twitch, Scheduler or other plug-ins.
 
 ## Folder add-ons: runtime registration
 
@@ -39,28 +38,36 @@ The base app discovers and starts a selected executable and injects these enviro
 
 The add-on declares its own controls in its source code and registers them after connecting:
 
-```python
-from rubber_ring.addon_sdk import connect_addon
+```rust
+use rr_sdk::{connect_addon, ConnectOptions};
+use serde_json::json;
 
-ADDON_MANIFEST = {
+let manifest = json!({
     "name": "Example Add-on",
     "description": "My integration settings live in the Rubber Ring panel.",
     "settings": [
         {"key": "host", "label": "Host", "type": "text", "default": "127.0.0.1"},
         {"key": "port", "label": "Port", "type": "number", "default": 4455, "min": 1, "max": 65535},
-        {"key": "password", "label": "Password", "type": "password", "default": "", "secret": True},
-        {"key": "enabled", "label": "Enable", "type": "checkbox", "default": True},
+        {"key": "password", "label": "Password", "type": "password", "default": "", "secret": true},
+        {"key": "enabled", "label": "Enable", "type": "checkbox", "default": true},
     ],
     "actions": [
         {"id": "test-connection", "label": "Test connection", "args": ["--test-connection"]}
     ],
-}
+});
 
-# Works in both modes: started by Rubber Ring (it injects the id and a one-process token)
-# or started by hand (then the add-on connects over HTTP under the id you give).
-connection = connect_addon(ADDON_MANIFEST, addon_id="example-addon", on_action=handle_action)
-print(connection.config)          # the saved settings, secrets included (only the add-on sees those)
+// Works in both modes: started by Rubber Ring (it injects the id and a one-process token)
+// or started by hand (then the add-on connects over HTTP under the id you give).
+let connection = connect_addon(
+    manifest,
+    ConnectOptions::new()
+        .addon_id("example-addon")
+        .on_action(|action, args| Ok(format!("ran {action} {args:?}"))),   // Ok(text) or Err(text) is shown in the panel
+);
+println!("{}", connection.config());   // the saved settings, secrets included (only the add-on sees those)
 ```
+
+The Rust SDK is the `rr-sdk` crate (`crates/rr-sdk`, `use rr_sdk::...`; see its `API.md`).
 
 The base app knows only the generic schema types; it does not know which integration is registering or what its fields mean. The contributed controls appear immediately after this registration succeeds. The base app knows only the generic control schema; the add-on defines its own name, descriptions, fields and actions. The SDK sends an authenticated heartbeat every four seconds. If the process exits, its file is removed, or heartbeats stop for 12 seconds, its contributed controls disappear. The file row remains while the executable is present so the user can start it again. Settings stay on disk; password-like values are redacted from responses.
 
@@ -106,13 +113,13 @@ curl -s -X POST http://127.0.0.1:8765/v1/addons/connect -H "Content-Type: applic
 curl -s -H "X-Rubber-Ring-Addon-Token: <token>" "http://127.0.0.1:8765/v1/addons/hello/poll?wait=10"
 ```
 
-**Closing together with Rubber Ring.** When Rubber Ring quits it sends `shutdown` to every connected program and stops the folder add-ons it launched. A program that was connected and then cannot reach Rubber Ring for 20 seconds (it crashed) should exit as well; `connect_addon` does both by default (`on_shutdown=` lets the program stop cleanly, `exit_with_base=False` is for a service that must outlive Rubber Ring). If Rubber Ring is not running yet when the program starts, the program just waits and connects later.
+**Closing together with Rubber Ring.** When Rubber Ring quits it sends `shutdown` to every connected program and stops the folder add-ons it launched. A program that was connected and then cannot reach Rubber Ring for 20 seconds (it crashed) should exit as well; `rr_sdk::connect_addon` does both by default (`ConnectOptions::on_shutdown` lets the program stop cleanly, `exit_with_base(false)` is for a service that must outlive Rubber Ring). If Rubber Ring is not running yet when the program starts, the program just waits and connects later.
 
 The API listens on `127.0.0.1` only and trusts programs on the same PC once they were allowed. Approval protects against impostors, mistakes and web pages, not against malware that already runs as you. Do not expose it to a network.
 
 ### Samples and schema
 
-- `examples/addons/python/hello_http.py` (standard library only), `examples/addons/node/hello-addon.mjs` (Node 18+) and `examples/addons/csharp/` (.NET 8; `dotnet run`) are complete add-ons: connect, wait for approval, settings, an action button, `disconnect`/`shutdown`/base-gone handling. The C# sample is compiled and run only by the `tests.yml` workflow; it was not run where this version was written.
+- `examples/addons/rust/` (Rust with `rr-sdk`; `cargo run`; `cargo test` runs it against the SDK's mock base), `examples/addons/node/hello-addon.mjs` (Node 18+) and `examples/addons/csharp/` (.NET 8; `dotnet run`) are complete add-ons: connect, wait for approval, settings, an action button, `disconnect`/`shutdown`/base-gone handling. The Rust sample is a standalone crate (not a member of the Rubber Ring workspace); the C# sample is compiled and run only by the `tests.yml` workflow; it was not run where this version was written.
 - `addons/manifest.schema.json` is a JSON Schema (2020-12) of the manifest, for editors and for validating a manifest in tests (`"$schema": "./manifest.schema.json"`).
 
 The panel's **Log** button shows the last lines of the add-on's log file (`GET /addons/<id>/log`); a program that connected over HTTP has no file there and keeps its own logs. Edits you have typed into an add-on's settings are kept when the panel redraws (for example because another add-on connected) until you press Save.
@@ -141,7 +148,7 @@ Use a stable `source_id` when publishing notifications so an add-on can clear on
 
 ## Build and install
 
-`build_rubber_ring.py` copies each built executable into `dist/addons/<addon-id>/`. For a manual install, copy the folder under `dist/addons/` beside `RubberRingFollower.exe`. There is no `addons/manifest.json` and no add-on list to edit when adding a new executable.
+The release packaging (`rr-tools package`) copies each built add-on executable into `dist/addons/<addon-id>/`. For a manual install, copy the folder under `dist/addons/` beside `RubberRingFollower.exe`. There is no `addons/manifest.json` and no add-on list to edit when adding a new executable.
 
 ## OBS output and transparency
 
