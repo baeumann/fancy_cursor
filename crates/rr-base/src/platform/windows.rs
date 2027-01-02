@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rr_base::config;
 use rr_core::Shared;
@@ -15,6 +16,7 @@ use rr_render::{Buttons, Rect, Surface};
 use windows_sys::Win32::Foundation::{
     HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, SYSTEMTIME, WPARAM,
 };
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
@@ -24,6 +26,12 @@ use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SN
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, ProcessPowerThrottling, SetProcessInformation,
+    SetThreadPriority, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    PROCESS_POWER_THROTTLING_STATE, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -33,9 +41,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetSystemMetrics, LoadCursorW, MessageBoxW, PeekMessageW, RegisterClassExW, SetWindowPos,
-    ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR,
-    MB_OK, MSG, PM_REMOVE, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    GetSystemMetrics, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, PeekMessageW,
+    RegisterClassExW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    HWND_TOPMOST, IDC_ARROW, IMAGE_ICON, LR_SHARED, MB_ICONERROR, MB_OK, MSG, PM_REMOVE,
+    SM_CMONITORS, SM_CXSMICON, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYSMICON, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CLOSE, WM_ENDSESSION, WM_HOTKEY, WM_QUIT,
     WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -47,6 +56,10 @@ use super::{scale_from_display, Backend};
 /// Set by the window procedure (close from the taskbar, sign-out).
 static QUIT: AtomicBool = AtomicBool::new(false);
 const EXIT_HOTKEY_ID: i32 = 1;
+/// The icon that `build.rs` puts into the program.
+const ICON_ID: usize = 1;
+/// Faster screens than this get every second refresh: about 180 frames a second at most.
+const MIN_FRAME: Duration = Duration::from_micros(5_500);
 /// Surface ids, bottom to top.
 const LAYERS: [u8; 2] = [0, 1];
 
@@ -292,6 +305,29 @@ pub struct Active {
     dpi_awareness: &'static str,
     cursor: (f32, f32),
     fast_timer: bool,
+    last_frame: Instant,
+}
+
+/// Keeps Windows from slowing this background program down, which shows as a stuttering overlay: no "efficiency
+/// mode", no coarse timers, and a slightly raised priority for the thread that draws.
+fn keep_smooth() {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // SAFETY: the pseudo handles are always valid and `state` matches the information class and size.  Older
+    // Windows versions refuse the call, which is fine.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            std::ptr::from_ref(&state).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
 }
 
 /// Creates the windows, registers the exit hotkey and makes the process DPI aware.
@@ -301,12 +337,28 @@ pub fn create_backend(settings_dir: &Path) -> Result<Active, String> {
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } != 0;
     // SAFETY: a null name returns the handle of this executable.
     let instance = unsafe { GetModuleHandleW(null()) };
+    keep_smooth();
+    // SAFETY: a resource id of this executable; null (no icon) when the resource is missing.
+    let icon = unsafe { LoadIconW(instance, ICON_ID as *const u16) };
+    // SAFETY: as above, at the small size the taskbar and Alt+Tab use.
+    let small_icon = unsafe {
+        LoadImageW(
+            instance,
+            ICON_ID as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        )
+    };
     let class = wide("RubberRingOverlay");
     let description = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
         lpszClassName: class.as_ptr(),
+        hIcon: icon,
+        hIconSm: small_icon,
         // SAFETY: loading a stock cursor.
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
         // SAFETY: zero is the documented "none" for every other member.
@@ -378,6 +430,7 @@ pub fn create_backend(settings_dir: &Path) -> Result<Active, String> {
         },
         cursor: (0.0, 0.0),
         fast_timer: false,
+        last_frame: Instant::now(),
     })
 }
 
@@ -473,6 +526,28 @@ impl Backend for Active {
             right: held(VK_RBUTTON),
             middle: held(VK_MBUTTON),
         }
+    }
+    /// One frame per screen refresh.  A timer of its own drifts against the screen, which shows the same frame
+    /// twice every so often and skips the next one.
+    fn wait_for_frame(&mut self, deadline: Instant) {
+        if self.layers.iter().any(|l| l.visible) {
+            // A few refreshes at most: a very fast screen needs more than one, and a flush that returns at once
+            // (display off) must not turn this into a busy loop.
+            for _ in 0..3 {
+                // SAFETY: no preconditions; waits for the desktop window manager's next composition.
+                if unsafe { DwmFlush() } != 0 {
+                    break;
+                }
+                if self.last_frame.elapsed() >= MIN_FRAME {
+                    self.last_frame = Instant::now();
+                    return;
+                }
+            }
+        }
+        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        self.last_frame = Instant::now();
     }
     fn present(&mut self, surfaces: &[Surface<'_>]) {
         for layer in &mut self.layers {

@@ -1,6 +1,7 @@
 //! The simulation (ring, texts, sprite, chat, visualizer, toast, ripples) and the frame composition.
 
 use crate::gfx::{Canvas, Parts, TextEngine};
+use crate::orbit::Orbit;
 use crate::smoke::{BurstBox, Smoke};
 use crate::viz::{Metrics, Viz};
 use crate::{Buttons, EngineConfig, Frame, Input, Stats, Surface};
@@ -19,6 +20,7 @@ use std::time::Instant;
 /// Fixed physics step: the Python constants are per frame at 60 fps.
 const STEP: f64 = 1.0 / 60.0;
 const MAX_SUBSTEPS: usize = 6;
+const PHASE_SPEED: f64 = 0.075;
 const RIPPLE_LIFE: f64 = 0.65;
 const MAX_RIPPLES: usize = 5;
 const TOAST_FADE_IN: f64 = 0.18;
@@ -31,6 +33,9 @@ const PT: f32 = 4.0 / 3.0;
 const OUTLINE_RGB: [u8; 3] = [0, 0, 0];
 
 pub(crate) struct RingNode {
+    /// Where it is drawn: between the last physics step and the next one.
+    pub rx: f64,
+    pub ry: f64,
     pub ch: char,
     pub x: f64,
     pub y: f64,
@@ -42,6 +47,9 @@ pub(crate) struct RingNode {
 }
 
 pub(crate) struct HNode {
+    /// Where it is drawn: between the last physics step and the next one.
+    pub rx: f64,
+    pub ry: f64,
     pub ch: char,
     pub index: usize,
     pub x: f64,
@@ -51,6 +59,9 @@ pub(crate) struct HNode {
 }
 
 pub(crate) struct PNode {
+    /// Where it is drawn: between the last physics step and the next one.
+    pub rx: f64,
+    pub ry: f64,
     pub row: usize,
     pub col: usize,
     pub rgb: [u8; 3],
@@ -62,6 +73,9 @@ pub(crate) struct PNode {
 }
 
 pub(crate) struct Bubble {
+    /// Where it is drawn: between the last physics step and the next one.
+    pub rx: f64,
+    pub ry: f64,
     pub id: String,
     pub username: String,
     pub message: String,
@@ -148,6 +162,7 @@ pub struct Engine {
     pub(crate) bubbles: Vec<Bubble>,
     // visualizer
     pub(crate) viz: Viz,
+    pub(crate) orbit: Orbit,
     // toast
     pub(crate) toast: Option<ToastState>,
     ripples: Vec<Ripple>,
@@ -222,6 +237,7 @@ impl Engine {
             pnodes: Vec::new(),
             bubbles: Vec::new(),
             viz: Viz::default(),
+            orbit: Orbit::default(),
             toast: None,
             ripples: Vec::with_capacity(MAX_RIPPLES + 1),
             primed: false,
@@ -312,35 +328,19 @@ impl Engine {
             Command::Update(u) => self.apply_update(&u),
             Command::Scale { scale, .. } => self.set_ui_scale(scale),
             Command::Alert(toast) => self.show_toast(toast),
-            Command::Horizontal(state) => {
-                self.horizontal = state;
-                self.rebuild_horizontal();
-            }
-            Command::PixelMap(state) => {
-                self.pixel = state;
-                self.rebuild_pixel();
-            }
+            Command::Horizontal(state) => self.set_horizontal(state),
+            Command::PixelMap(state) => self.set_pixel(state),
+            Command::Icons(state) => self.orbit.set(state, self.clock),
             Command::OverlayAlert {
                 generation,
                 ring,
                 horizontal,
                 pixel_map,
             } => {
-                if let Some(t) = ring.text {
-                    self.current_text = t;
-                }
-                if let Some(c) = ring.color {
-                    self.current_color = c;
-                }
-                if let Some(v) = ring.visible {
-                    self.visible = v;
-                }
+                self.apply_update(&ring);
                 self.active_generation = generation;
-                self.rebuild_ring();
-                self.horizontal = horizontal;
-                self.rebuild_horizontal();
-                self.pixel = pixel_map;
-                self.rebuild_pixel();
+                self.set_horizontal(horizontal);
+                self.set_pixel(pixel_map);
             }
             Command::OverlayClear { generation } => {
                 if generation != self.active_generation {
@@ -366,17 +366,39 @@ impl Engine {
                 rebuild = true;
             }
         }
+        // a new colour needs no rebuild: the letters stay where they are
         if let Some(c) = &u.color {
-            if *c != self.current_color {
-                self.current_color = c.clone();
-                rebuild = true;
-            }
+            self.current_color.clone_from(c);
         }
         if let Some(v) = u.visible {
             self.visible = v;
         }
         if rebuild {
             self.rebuild_ring();
+        }
+    }
+
+    /// Places the letters anew only when the text (or whether it is shown) changed.
+    fn set_horizontal(&mut self, state: HorizontalState) {
+        let same = state.visible == self.horizontal.visible
+            && state.text == self.horizontal.text
+            && !self.hnodes.is_empty();
+        self.horizontal = state;
+        if !same {
+            self.rebuild_horizontal();
+        }
+    }
+
+    /// Places the pixels anew only when the picture changed.
+    fn set_pixel(&mut self, state: PixelMapState) {
+        let same = state.visible == self.pixel.visible
+            && state.rows == self.pixel.rows
+            && state.palette == self.pixel.palette
+            && state.pixel_size == self.pixel.pixel_size
+            && !self.pnodes.is_empty();
+        self.pixel = state;
+        if !same {
+            self.rebuild_pixel();
         }
     }
 
@@ -395,6 +417,7 @@ impl Engine {
         self.rebuild_horizontal();
         self.rebuild_pixel();
         self.viz.snap();
+        self.orbit.snap();
         self.rebuild_chat_images();
         self.rebuild_toast_image();
     }
@@ -423,6 +446,8 @@ impl Engine {
                     h: 0.0,
                     x: 0.0,
                     y: 0.0,
+                    rx: 0.0,
+                    ry: 0.0,
                     vx: 0.0,
                     vy: 0.0,
                     img: Vec::new(),
@@ -484,6 +509,8 @@ impl Engine {
                 ch,
                 x: cx + radius * angle.cos(),
                 y: cy + radius * angle.sin(),
+                rx: cx + radius * angle.cos(),
+                ry: cy + radius * angle.sin(),
                 vx: 0.0,
                 vy: 0.0,
                 cos_a: angle.cos(),
@@ -518,6 +545,8 @@ impl Engine {
                 index: i,
                 x,
                 y,
+                rx: x,
+                ry: y,
                 vx: 0.0,
                 vy: 0.0,
             });
@@ -560,6 +589,8 @@ impl Engine {
                     color,
                     x,
                     y,
+                    rx: x,
+                    ry: y,
                     vx: 0.0,
                     vy: 0.0,
                 });
@@ -1078,6 +1109,26 @@ impl Engine {
         self.burst(amount, accent, 0.3, 0);
     }
 
+    /// A small puff of smoke where an add-on badge appears.
+    fn puff_new_badges(&mut self) {
+        let new = self.orbit.take_new(self.ui);
+        if new.is_empty() || !self.primed || self.density <= 0.0 {
+            return;
+        }
+        self.boxes.clear();
+        let mut accent = 0xA78BFA;
+        for &(x, y, half, rgb) in new.iter().take(crate::smoke::MAX_ANCHORS) {
+            accent = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+            self.boxes.push(BurstBox {
+                cx: x as f32,
+                cy: y as f32,
+                hw: half as f32,
+                hh: half as f32,
+            });
+        }
+        self.burst((24.0_f64 * new.len() as f64).min(90.0), accent, 0.0, 0);
+    }
+
     fn pixel_key(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.pixel.rows.hash(&mut h);
@@ -1099,6 +1150,7 @@ impl Engine {
             || (self.horizontal.visible && !self.hnodes.is_empty())
             || (self.pixel.visible && !self.pnodes.is_empty())
             || self.viz.visible
+            || self.orbit.visible()
             || !self.bubbles.is_empty()
             || self.toast.is_some()
             || self.smoke.count() > 0
@@ -1184,6 +1236,7 @@ impl Engine {
             self.dirty = true;
         }
         self.viz.expire(self.clock);
+        self.orbit.advance(dt, self.clock);
 
         self.place_fresh_bubbles();
 
@@ -1198,8 +1251,17 @@ impl Engine {
             self.acc = 0.0;
         }
 
+        let ahead = (self.acc / STEP).clamp(0.0, 1.0);
+        self.look_ahead(ahead);
         let metrics = self.viz_metrics();
-        self.viz.layout(self.phase, metrics);
+        self.viz.layout(
+            self.phase + ahead * PHASE_SPEED,
+            ahead,
+            self.cursor,
+            metrics,
+        );
+        self.orbit.layout(self.cursor, ahead, self.ui);
+        self.puff_new_badges();
         self.detect_triggers();
         if std::mem::take(&mut self.beat) && self.primed {
             self.viz_burst(4.0, true);
@@ -1229,6 +1291,7 @@ impl Engine {
             if b.fresh {
                 b.x = tx;
                 b.y = y;
+                (b.rx, b.ry) = (tx, y);
                 b.fresh = false;
                 if emit && self.boxes.len() < crate::smoke::MAX_ANCHORS {
                     self.boxes.push(BurstBox {
@@ -1248,8 +1311,73 @@ impl Engine {
         }
     }
 
+    /// Frames rarely last exactly one physics step: some would run none (everything stands still) and the next one
+    /// two (everything jumps).  So each frame draws the point `ahead` (0..1) of the way to the next step, computed
+    /// with the newest cursor position.  Nothing lags behind, and the simulation itself is not changed.
+    fn look_ahead(&mut self, ahead: f64) {
+        let (mx, my) = self.cursor;
+        if !self.nodes.is_empty() {
+            let (so, co) = (self.angle_offset + SPIN_SPEED).sin_cos();
+            let radius = self.u(RING_RADIUS as f64);
+            for n in &mut self.nodes {
+                let tx = mx + radius * (n.cos_a * co - n.sin_a * so);
+                let ty = my + radius * (n.sin_a * co + n.cos_a * so);
+                n.rx = n.x + (n.vx + (tx - n.x) * n.stiffness) * DAMPING * ahead;
+                n.ry = n.y + (n.vy + (ty - n.y) * n.stiffness) * DAMPING * ahead;
+            }
+        }
+
+        let count = self.hnodes.len();
+        for i in 0..count {
+            let (tx, ty) = self.horizontal_targets(self.hnodes[i].index, count);
+            let n = &mut self.hnodes[i];
+            n.rx = n.x + (n.vx + (tx - n.x) * 0.36) * 0.60 * ahead;
+            n.ry = n.y + (n.vy + (ty - n.y) * 0.36) * 0.60 * ahead;
+        }
+
+        if !self.pnodes.is_empty() {
+            let amp = self.pixel_wobble();
+            for i in 0..self.pnodes.len() {
+                let (tx, ty) = self.pixel_goal(i, self.phase + PHASE_SPEED, amp);
+                let n = &mut self.pnodes[i];
+                n.rx = n.x + (n.vx + (tx - n.x) * 0.34) * 0.61 * ahead;
+                n.ry = n.y + (n.vy + (ty - n.y) * 0.34) * 0.61 * ahead;
+            }
+        }
+
+        if !self.bubbles.is_empty() {
+            let (tx, ty) = self.chat_targets();
+            let gap = self.u(CHAT_BUBBLE_GAP as f64);
+            let mut y = ty;
+            for b in &mut self.bubbles {
+                b.rx = b.x + (b.vx + (tx - b.x) * 0.42) * 0.62 * ahead;
+                b.ry = b.y + (b.vy + (y - b.y) * 0.42) * 0.62 * ahead;
+                y += b.h + gap;
+            }
+        }
+    }
+
+    fn pixel_wobble(&self) -> f64 {
+        if self.pixel.wobble {
+            (self.pixel_size() * 0.24).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Where pixel `i` is heading at animation `phase`.
+    fn pixel_goal(&self, i: usize, phase: f64, amp: f64) -> (f64, f64) {
+        let (row, col) = (self.pnodes[i].row, self.pnodes[i].col);
+        let phase = phase + row as f64 * 0.63 + col as f64 * 0.47;
+        let (tx, ty) = self.pixel_target(row, col);
+        (
+            tx + (phase * 0.92).sin() * amp,
+            ty + (phase * 1.08).cos() * amp,
+        )
+    }
+
     fn physics(&mut self) {
-        self.phase += 0.075;
+        self.phase += PHASE_SPEED;
         let (mx, my) = self.cursor;
 
         if self.visible && !self.nodes.is_empty() {
@@ -1279,18 +1407,9 @@ impl Engine {
         }
 
         if self.pixel.visible && !self.pnodes.is_empty() {
-            let ps = self.pixel_size();
-            let amp = if self.pixel.wobble {
-                (ps * 0.24).max(0.0)
-            } else {
-                0.0
-            };
+            let amp = self.pixel_wobble();
             for i in 0..self.pnodes.len() {
-                let (row, col) = (self.pnodes[i].row, self.pnodes[i].col);
-                let phase = self.phase + row as f64 * 0.63 + col as f64 * 0.47;
-                let (mut tx, mut ty) = self.pixel_target(row, col);
-                tx += (phase * 0.92).sin() * amp;
-                ty += (phase * 1.08).cos() * amp;
+                let (tx, ty) = self.pixel_goal(i, self.phase, amp);
                 let n = &mut self.pnodes[i];
                 n.vx = (n.vx + (tx - n.x) * 0.34) * 0.61;
                 n.vy = (n.vy + (ty - n.y) * 0.34) * 0.61;
@@ -1301,6 +1420,7 @@ impl Engine {
 
         let metrics = self.viz_metrics();
         self.beat |= self.viz.physics(self.cursor, metrics);
+        self.orbit.physics(self.cursor, self.viz.circles_reach());
 
         if !self.bubbles.is_empty() {
             let (tx, ty) = self.chat_targets();
@@ -1338,10 +1458,10 @@ impl Engine {
             for n in &self.nodes {
                 Self::union(
                     &mut b,
-                    n.x as f32 - e,
-                    n.y as f32 - e,
-                    n.x as f32 + e,
-                    n.y as f32 + e,
+                    n.rx as f32 - e,
+                    n.ry as f32 - e,
+                    n.rx as f32 + e,
+                    n.ry as f32 + e,
                 );
             }
         }
@@ -1350,10 +1470,10 @@ impl Engine {
             for n in &self.hnodes {
                 Self::union(
                     &mut b,
-                    n.x as f32 - e,
-                    n.y as f32 - e,
-                    n.x as f32 + e,
-                    n.y as f32 + e,
+                    n.rx as f32 - e,
+                    n.ry as f32 - e,
+                    n.rx as f32 + e,
+                    n.ry as f32 + e,
                 );
             }
         }
@@ -1362,10 +1482,10 @@ impl Engine {
             for n in &self.pnodes {
                 Self::union(
                     &mut b,
-                    n.x as f32 - e,
-                    n.y as f32 - e,
-                    n.x as f32 + e,
-                    n.y as f32 + e,
+                    n.rx as f32 - e,
+                    n.ry as f32 - e,
+                    n.rx as f32 + e,
+                    n.ry as f32 + e,
                 );
             }
         }
@@ -1378,13 +1498,21 @@ impl Engine {
                 (c.y + c.h) as f32 + 2.0,
             );
         }
+        for c in &self.viz.circles {
+            let r = (c.radius + c.width / 2.0 + 2.0) as f32;
+            let (x, y) = (c.x as f32, c.y as f32);
+            Self::union(&mut b, x - r, y - r, x + r, y + r);
+        }
+        if let Some([x0, y0, x1, y1]) = self.orbit.bounds(&self.text, self.ui) {
+            Self::union(&mut b, x0, y0, x1, y1);
+        }
         for bu in &self.bubbles {
             Self::union(
                 &mut b,
-                bu.x as f32 - 2.0,
-                bu.y as f32 - 2.0,
-                (bu.x + bu.iw as f64) as f32 + 2.0,
-                (bu.y + bu.ih as f64) as f32 + 2.0,
+                bu.rx as f32 - 2.0,
+                bu.ry as f32 - 2.0,
+                (bu.rx + bu.iw as f64) as f32 + 2.0,
+                (bu.ry + bu.ih as f64) as f32 + 2.0,
             );
         }
         for r in &self.ripples {
@@ -1569,8 +1697,8 @@ impl Engine {
                         cv,
                         n.ch,
                         px,
-                        (n.x - fx) as f32,
-                        (n.y - fy) as f32,
+                        (n.rx - fx) as f32,
+                        (n.ry - fy) as f32,
                         ring_rgb,
                         outline,
                         pass,
@@ -1589,8 +1717,8 @@ impl Engine {
                         cv,
                         n.ch,
                         px,
-                        (n.x - fx) as f32,
-                        (n.y - fy) as f32,
+                        (n.rx - fx) as f32,
+                        (n.ry - fy) as f32,
                         rgb,
                         outline,
                         pass,
@@ -1603,8 +1731,8 @@ impl Engine {
             let size = self.pixel_size() as i32;
             let border = (ui.round() as i32).max(1).min(size / 3);
             for n in &self.pnodes {
-                let x = (n.x - fx).round() as i32 - size / 2;
-                let y = (n.y - fy).round() as i32 - size / 2;
+                let x = (n.rx - fx).round() as i32 - size / 2;
+                let y = (n.ry - fy).round() as i32 - size / 2;
                 cv.fill_rect(x, y, x + size, y + size, [0x10, 0x10, 0x10], 1.0);
                 cv.fill_rect(
                     x + border,
@@ -1615,6 +1743,26 @@ impl Engine {
                     1.0,
                 );
             }
+        }
+
+        // strokes of one circle follow each other and are drawn in one pass
+        for same in self
+            .viz
+            .circles
+            .chunk_by(|a, b| (a.x, a.y, a.radius) == (b.x, b.y, b.radius))
+        {
+            let mut strokes = [(0.0f32, [0u8; 3], 0.0f32); 3];
+            let count = same.len().min(strokes.len());
+            for (stroke, c) in strokes.iter_mut().zip(same) {
+                *stroke = (c.width as f32, c.rgb, c.alpha);
+            }
+            let c = &same[0];
+            cv.halo(
+                (c.x - fx) as f32,
+                (c.y - fy) as f32,
+                c.radius as f32,
+                &strokes[..count],
+            );
         }
 
         let edge = (ui.round() as i32).max(1);
@@ -1647,13 +1795,15 @@ impl Engine {
             }
         }
 
+        self.orbit.draw(cv, &mut self.text, fx, fy, self.ui);
+
         for b in &self.bubbles {
             cv.blit(
                 &b.img,
                 b.iw,
                 b.ih,
-                (b.x - fx).round() as i32,
-                (b.y - fy).round() as i32,
+                (b.rx - fx).round() as i32,
+                (b.ry - fy).round() as i32,
                 b.opacity(),
             );
         }
@@ -1692,4 +1842,148 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
     pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     pb.close();
     pb.finish()
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    use crate::Rect;
+    use rr_core::visual::{
+        normalize_horizontal_payload, normalize_icons_payload, normalize_visualizer_payload,
+    };
+    use serde_json::json;
+
+    const SCREEN: Rect = Rect {
+        x: 0,
+        y: 0,
+        w: 3000,
+        h: 1200,
+    };
+
+    fn input(x: f64, dt: f64) -> Input {
+        Input {
+            cursor: (x as f32, 600.0),
+            screen: SCREEN,
+            dt: dt as f32,
+            ..Default::default()
+        }
+    }
+
+    /// Average drawn position of the ring: its centre, whatever the spin.
+    fn ring_centre(e: &Engine) -> f64 {
+        e.nodes.iter().map(|n| n.rx).sum::<f64>() / e.nodes.len() as f64
+    }
+
+    /// The stutter: frames never arrive exactly 1/60 s apart, so a frame used to get no physics step (the ring
+    /// stood still) or two (it jumped).
+    #[test]
+    fn even_cursor_motion_stays_even_when_frame_times_jitter() {
+        for rate in [60.0, 144.0] {
+            let mut e = Engine::new(EngineConfig::default());
+            let speed = 600.0; // pixels a second
+            let (mut time, mut before) = (0.0, None);
+            for i in 0..400 {
+                let dt = 1.0 / rate + [0.0008, -0.0008, 0.0003, -0.0003][i % 4];
+                time += dt;
+                e.step(&input(100.0 + speed * time, dt));
+                if i < 150 {
+                    continue; // let the springs settle
+                }
+                let centre = ring_centre(&e);
+                if let Some(before) = before {
+                    let moved: f64 = centre - before;
+                    assert!(
+                        (moved - speed * dt).abs() < 0.25 * speed / rate,
+                        "at {rate} Hz a frame moved {moved:.2} px instead of {:.2}",
+                        speed * dt
+                    );
+                }
+                before = Some(centre);
+            }
+        }
+    }
+
+    /// Add-ons post their state again and again; that must not move anything by itself.
+    #[test]
+    fn posting_the_same_text_again_does_not_make_it_jump() {
+        let mut e = Engine::new(EngineConfig::default());
+        let state = normalize_horizontal_payload(
+            &json!({"text": "HELLO", "visible": true}),
+            &HorizontalState::default(),
+        )
+        .unwrap();
+        e.step(&input(500.0, 1.0 / 60.0));
+        e.apply(Command::Horizontal(state.clone()));
+        for i in 0..30 {
+            e.step(&input(500.0 + 25.0 * f64::from(i), 1.0 / 60.0)); // trailing behind the cursor
+        }
+        let before: Vec<f64> = e.hnodes.iter().map(|n| n.x).collect();
+        assert!(!before.is_empty());
+        e.apply(Command::Horizontal(state));
+        let after: Vec<f64> = e.hnodes.iter().map(|n| n.x).collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn addon_badges_show_up_and_vanish_when_the_addon_stops_posting() {
+        let mut e = Engine::new(EngineConfig::default());
+        e.step(&input(500.0, 1.0 / 60.0));
+        let state = normalize_icons_payload(&json!({"items": [
+            {"id": "a", "name": "Alpha", "kind": "clock", "color": "#F5B544"},
+            {"id": "b", "kind": "chat"},
+        ]}))
+        .unwrap();
+        e.apply(Command::Icons(state));
+        e.step(&input(500.0, 1.0 / 60.0));
+        assert!(e.orbit.visible());
+        for _ in 0..(8.0 * 60.0) as usize {
+            e.step(&input(500.0, 1.0 / 60.0));
+        }
+        assert!(!e.orbit.visible());
+    }
+
+    #[test]
+    fn the_rings_style_draws_circles_instead_of_bars() {
+        let frame = |style: &str| {
+            let mut e = Engine::new(EngineConfig::default());
+            e.step(&input(500.0, 1.0 / 60.0));
+            let state = normalize_visualizer_payload(
+                &json!({"levels": [0.9, 0.7, 0.5, 0.4, 0.3, 0.2, 0.2, 0.1], "visible": true, "style": style}),
+                None,
+            )
+            .unwrap();
+            e.set_visualizer(&state);
+            for _ in 0..10 {
+                e.step(&input(500.0, 1.0 / 60.0));
+            }
+            (e.viz.circles.len(), e.viz.cells.iter().any(|c| c.solid))
+        };
+        assert_eq!(frame("bars"), (0, true));
+        let (circles, bars) = frame("rings");
+        assert!(circles > 0 && !bars);
+        let (circles, bars) = frame("both");
+        assert!(circles > 0 && bars);
+    }
+
+    #[test]
+    fn badges_move_outside_the_circles() {
+        let mut e = Engine::new(EngineConfig::default());
+        let badges = normalize_icons_payload(&json!({"items": [{"id": "a"}]})).unwrap();
+        let circles = normalize_visualizer_payload(
+            &json!({"levels": [0.5, 0.5], "style": "rings", "visible": true}),
+            None,
+        )
+        .unwrap();
+        e.step(&input(500.0, 1.0 / 60.0));
+        e.apply(Command::Icons(badges.clone()));
+        let distance = |e: &mut Engine| {
+            for _ in 0..90 {
+                e.set_visualizer(&circles);
+                e.step(&input(500.0, 1.0 / 60.0));
+            }
+            let (x, y) = e.orbit.first_badge().unwrap();
+            ((x - 500.0).powi(2) + (y - 600.0).powi(2)).sqrt()
+        };
+        assert!(distance(&mut e) > 125.0 + badges.icon_size as f64);
+    }
 }

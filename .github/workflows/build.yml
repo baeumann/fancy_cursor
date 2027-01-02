@@ -1,6 +1,6 @@
 name: Build and release
 
-# Release: push a tag that matches the version in Cargo.toml (v4.1.0 or v.4.1.0), or open
+# Release: push a tag that matches the version in Cargo.toml (v4.2.0 or v.4.2.0), or open
 # Actions > "Build and release" > "Run workflow", tick "release", and the tag is created for you.
 on:
   push:
@@ -66,8 +66,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    outputs:
-      tag: ${{ steps.tag.outputs.tag }}
+      actions: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -95,24 +94,12 @@ jobs:
           else
             gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "Rubber Ring Follower $TAG" --notes-file RELEASE_NOTES.md --latest
           fi
-
-  # Runs after the release exists, so a missing or failing macOS runner never holds it back.
-  macos:
-    name: Add the macOS package
-    needs: release
-    runs-on: macos-15
-    continue-on-error: true
-    timeout-minutes: 40
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --workspace
-      - run: cargo run --release -p rr-tools -- package
-      - name: Attach to the release
+      # macOS is built by a workflow of its own (macos.yml): a missing Mac runner can then neither hold this
+      # release back nor mark this run as failed.
+      - name: Start the macOS build
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release.outputs.tag }}
-        run: gh release upload "$TAG" dist/* --clobber
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh workflow run macos.yml --ref "$TAG" -f tag="$TAG" ||
+            echo "::warning::The macOS build could not be started. Run it by hand: Actions > macOS package."

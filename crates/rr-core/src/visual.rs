@@ -428,6 +428,8 @@ pub struct VisualizerState {
     pub peak_color: String,
     /// `"rainbow"` (moving colours) or `"custom"` (the three colours above).
     pub color_mode: String,
+    /// `"bars"` (spectrum grid), `"rings"` (concentric circles around the cursor) or `"both"`.
+    pub style: String,
     /// Whether it is drawn.
     pub visible: bool,
     /// Offset from the cursor in pixels.
@@ -448,6 +450,7 @@ impl Default for VisualizerState {
             accent_color: "#37BFFF".into(),
             peak_color: "#FF4BC8".into(),
             color_mode: "rainbow".into(),
+            style: "bars".into(),
             visible: false,
             offset_x: 150,
             offset_y: 90,
@@ -548,6 +551,12 @@ pub fn normalize_visualizer_payload(
             result.color_mode = "custom".into();
         }
     }
+    if let Some(raw) = payload.get("style") {
+        result.style = match raw.as_str() {
+            Some(style @ ("bars" | "rings" | "both")) => style.to_string(),
+            _ => return Err(Error::new("style must be bars, rings or both.")),
+        };
+    }
     if let Some(raw) = payload.get("offset_x") {
         result.offset_x = parse_offset(raw, "offset_x")?;
     }
@@ -574,6 +583,7 @@ pub fn normalize_visualizer_payload(
         "offset_x",
         "offset_y",
         "wobble",
+        "style",
         "visible",
         "clear",
     ]
@@ -608,6 +618,115 @@ impl FrameMailbox {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// add-on badges orbiting the cursor (POST /addon-icons)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Most badges that are drawn; further add-ons only count.
+pub const MAX_ADDON_ICONS: usize = 20;
+
+/// One running add-on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct AddonIcon {
+    /// Add-on id.
+    pub id: String,
+    /// Shown for a moment when the add-on appears.
+    pub name: String,
+    /// `equalizer`, `monitor`, `clock`, `bell`, `chat`; anything else is drawn as the first letter of the name.
+    pub kind: String,
+    /// `#RRGGBB`.
+    pub color: String,
+}
+
+/// The badges around the cursor.  The renderer drops them a few seconds after the last update.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IconsState {
+    /// Whether they are drawn.
+    pub visible: bool,
+    /// The badges, in drawing order.
+    pub items: Vec<AddonIcon>,
+    /// Running add-ons, including those without a badge.
+    pub total_count: i64,
+    /// Whether the number is shown.
+    pub show_count: bool,
+    /// Keep the names next to the badges instead of only showing them when an add-on appears.
+    pub show_names: bool,
+    /// Badge radius in pixels (7..=18).
+    pub icon_size: i64,
+    /// Distance from the cursor in pixels (48..=160).
+    pub orbit_radius: i64,
+}
+
+impl Default for IconsState {
+    fn default() -> Self {
+        IconsState {
+            visible: false,
+            items: Vec::new(),
+            total_count: 0,
+            show_count: true,
+            show_names: false,
+            icon_size: 11,
+            orbit_radius: 78,
+        }
+    }
+}
+
+/// Validates a `POST /addon-icons` body.  Unlike the other layers it always replaces the whole state.
+pub fn normalize_icons_payload(payload: &Value) -> Result<IconsState> {
+    let payload = object(payload)?;
+    let mut result = IconsState::default();
+    let flag = |key: &str, default: bool| match payload.get(key) {
+        Some(value) => parse_bool(value, key),
+        None => Ok(default),
+    };
+    result.visible = flag("visible", true)?;
+    result.show_count = flag("show_count", true)?;
+    result.show_names = flag("show_names", false)?;
+    let number = |key: &str, default: i64, low: i64, high: i64| match payload.get(key) {
+        Some(value) => parse_offset(value, key).map(|n| n.clamp(low, high)),
+        None => Ok(default),
+    };
+    result.icon_size = number("icon_size", result.icon_size, 7, 18)?;
+    result.orbit_radius = number("orbit_radius", result.orbit_radius, 48, 160)?;
+    if let Some(raw) = payload.get("items") {
+        let items = raw
+            .as_array()
+            .ok_or_else(|| Error::new("items must be a list."))?;
+        for item in items.iter().take(MAX_ADDON_ICONS) {
+            let text = |key: &str| {
+                item.get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(48)
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            };
+            let id = text("id");
+            if id.is_empty() {
+                return Err(Error::new("Every item needs an id."));
+            }
+            let name = Some(text("name")).filter(|n| !n.is_empty());
+            let color = match item.get("color") {
+                Some(value) => normalize_color(value)?,
+                None => "#A78BFA".into(),
+            };
+            result.items.push(AddonIcon {
+                name: name.unwrap_or_else(|| id.clone()),
+                id,
+                kind: text("kind"),
+                color,
+            });
+        }
+    }
+    let shown = result.items.len() as i64;
+    result.total_count = number("total_count", shown, 0, 999)?.max(shown);
+    result.visible &= !result.items.is_empty();
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,7 +757,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&VisualizerState::default()).unwrap(),
-            r##"{"levels":[],"rows":12,"pixel_size":5,"color":"#00FFAA","accent_color":"#37BFFF","peak_color":"#FF4BC8","color_mode":"rainbow","visible":false,"offset_x":150,"offset_y":90,"wobble":true}"##
+            r##"{"levels":[],"rows":12,"pixel_size":5,"color":"#00FFAA","accent_color":"#37BFFF","peak_color":"#FF4BC8","color_mode":"rainbow","style":"bars","visible":false,"offset_x":150,"offset_y":90,"wobble":true}"##
         );
         let back: PixelMapState =
             serde_json::from_str(&serde_json::to_string(&PixelMapState::default()).unwrap())
@@ -1008,5 +1127,49 @@ mod tests {
             let _ = parse_offset(&odd, "x");
         }
         assert_eq!(parse_offset(&json!("  7  "), "x").unwrap(), 7);
+    }
+}
+
+#[cfg(test)]
+mod icon_and_style_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn addon_badges_are_cleaned_up() {
+        let state = normalize_icons_payload(&json!({
+            "icon_size": 999,
+            "orbit_radius": 1,
+            "total_count": 1,
+            "items": [{"id": " a ", "name": "one\ntwo"}, {"id": "b"}],
+        }))
+        .unwrap();
+        assert_eq!(
+            (state.icon_size, state.orbit_radius, state.total_count),
+            (18, 48, 2)
+        );
+        assert_eq!(state.items[0].id, "a");
+        assert_eq!(state.items[0].name, "onetwo");
+        assert_eq!(state.items[1].name, "b");
+        assert!(state.visible);
+        assert!(
+            !normalize_icons_payload(&json!({"items": []}))
+                .unwrap()
+                .visible
+        );
+        assert!(normalize_icons_payload(&json!({"items": [{}]})).is_err());
+        assert!(normalize_icons_payload(&json!({"items": 3})).is_err());
+        let many: Vec<_> = (0..40).map(|i| json!({"id": i.to_string()})).collect();
+        let state = normalize_icons_payload(&json!({"items": many})).unwrap();
+        assert_eq!(state.items.len(), MAX_ADDON_ICONS);
+    }
+
+    #[test]
+    fn the_visualizer_style_is_checked_and_kept() {
+        let rings = normalize_visualizer_payload(&json!({"style": "rings"}), None).unwrap();
+        assert_eq!(rings.style, "rings");
+        let same = normalize_visualizer_payload(&json!({"visible": true}), Some(&rings)).unwrap();
+        assert_eq!(same.style, "rings");
+        assert!(normalize_visualizer_payload(&json!({"style": "cubes"}), None).is_err());
     }
 }

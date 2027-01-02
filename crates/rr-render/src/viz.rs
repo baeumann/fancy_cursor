@@ -25,6 +25,30 @@ pub(crate) struct Cell {
     pub solid: bool,
 }
 
+/// One stroke of the ring style.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Circle {
+    pub x: f64,
+    pub y: f64,
+    pub radius: f64,
+    pub width: f64,
+    pub rgb: [u8; 3],
+    pub alpha: f32,
+}
+
+/// Concentric circles, inner = bass, outer = treble.
+const BANDS: usize = 6;
+const INNER_RADIUS: f64 = 60.0;
+const SPACING: f64 = 13.0;
+const WAVE_LIFE: f64 = 0.5;
+
+#[derive(Clone, Copy, Default)]
+struct Band {
+    shown: f64,
+    centre: (f64, f64),
+    speed: (f64, f64),
+}
+
 #[derive(Clone, Copy, Default)]
 struct Bar {
     shown: f64,
@@ -40,6 +64,10 @@ pub(crate) struct Viz {
     pub visible: bool,
     bars: Vec<Bar>,
     pub cells: Vec<Cell>,
+    bands: [Band; BANDS],
+    pub circles: Vec<Circle>,
+    /// Ages of the shock waves that start on a beat.
+    waves: Vec<f64>,
     last_frame: f64,
     /// The left end of the baseline follows the pointer on a spring.
     origin: (f64, f64),
@@ -106,8 +134,20 @@ impl Viz {
         self.placed = false;
         self.bars.clear();
         self.cells.clear();
+        self.bands = [Band::default(); BANDS];
+        self.circles.clear();
+        self.waves.clear();
         self.pulse = 0.0;
         self.bass_average = 0.0;
+    }
+
+    /// How far out (unscaled) the circles reach, 0 without circles.
+    pub fn circles_reach(&self) -> f64 {
+        if self.circles.is_empty() {
+            0.0
+        } else {
+            INNER_RADIUS + SPACING * (BANDS - 1) as f64 + 14.0
+        }
     }
 
     pub fn expire(&mut self, clock: f64) {
@@ -135,6 +175,7 @@ impl Viz {
             return false;
         }
         let (tx, ty) = self.target(cursor, m);
+        self.ring_physics(cursor);
         if !self.placed || !self.state.wobble {
             self.placed = true;
             self.origin = (tx, ty);
@@ -167,6 +208,9 @@ impl Viz {
             self.beats += 1;
             self.cooldown = BEAT_COOLDOWN;
             self.pulse = 1.0;
+            if self.state.style != "bars" {
+                self.waves.push(0.0);
+            }
         }
         self.bass_average += (bass - self.bass_average) * 0.05;
         self.pulse *= 0.88;
@@ -175,6 +219,116 @@ impl Viz {
     }
 
     /// Colour of the block `k` (from the bottom) of `column`.
+    fn rings_on(&self) -> bool {
+        self.state.style != "bars"
+    }
+
+    /// The outer circles follow more loosely than the inner ones, like jelly.
+    fn band_spring(&self, i: usize, cursor: (f64, f64)) -> (f64, f64) {
+        let band = &self.bands[i];
+        let stiffness = 0.42 - 0.04 * i as f64;
+        (
+            (band.speed.0 + (cursor.0 - band.centre.0) * stiffness) * 0.6,
+            (band.speed.1 + (cursor.1 - band.centre.1) * stiffness) * 0.6,
+        )
+    }
+
+    fn ring_physics(&mut self, cursor: (f64, f64)) {
+        for wave in &mut self.waves {
+            *wave += STEP;
+        }
+        self.waves.retain(|&age| age < WAVE_LIFE);
+        if !self.rings_on() || self.levels.is_empty() {
+            return;
+        }
+        let count = self.levels.len();
+        for i in 0..BANDS {
+            let from = (i * count / BANDS).min(count - 1);
+            let to = ((i + 1) * count / BANDS).clamp(from + 1, count);
+            let level = self.levels[from..to].iter().copied().fold(0.0, f64::max);
+            if !self.placed || !self.state.wobble {
+                self.bands[i].centre = cursor;
+                self.bands[i].speed = (0.0, 0.0);
+            } else {
+                let speed = self.band_spring(i, cursor);
+                let band = &mut self.bands[i];
+                band.speed = speed;
+                band.centre.0 += speed.0;
+                band.centre.1 += speed.1;
+            }
+            let band = &mut self.bands[i];
+            let rate = if level > band.shown { ATTACK } else { RELEASE };
+            band.shown += (level - band.shown) * rate;
+        }
+    }
+
+    fn ring_colour(&self, i: usize) -> [u8; 3] {
+        if self.state.color_mode == "custom" {
+            let chosen = match i {
+                0 | 1 => &self.state.color,
+                2 | 3 => &self.state.accent_color,
+                _ => &self.state.peak_color,
+            };
+            return crate::engine::rgb_of(chosen, [0, 0xFF, 0xAA]);
+        }
+        hsv(self.hue + i as f64 * 42.0, 0.74, 1.0)
+    }
+
+    fn ring_layout(&mut self, phase: f64, ahead: f64, cursor: (f64, f64), m: Metrics) {
+        let mut circles = std::mem::take(&mut self.circles);
+        circles.clear();
+        if self.visible && self.placed && self.rings_on() {
+            let mut stroke = |x, y, radius, width, rgb, alpha: f64| {
+                circles.push(Circle {
+                    x,
+                    y,
+                    radius,
+                    width,
+                    rgb,
+                    alpha: alpha.clamp(0.0, 1.0) as f32,
+                });
+            };
+            for (i, band) in self.bands.iter().enumerate() {
+                let (x, y) = if self.state.wobble {
+                    let speed = self.band_spring(i, cursor);
+                    (
+                        band.centre.0 + speed.0 * ahead,
+                        band.centre.1 + speed.1 * ahead,
+                    )
+                } else {
+                    cursor
+                };
+                let level = band.shown;
+                let breath = (phase * 0.9 + i as f64 * 0.8).sin() * 0.8;
+                let radius =
+                    (INNER_RADIUS + SPACING * i as f64 + level * 10.0 + breath + self.pulse * 2.0)
+                        * m.ui;
+                let width = (1.2 + 5.0 * level) * m.ui;
+                let alpha = 0.16 + 0.78 * level;
+                let rgb = self.ring_colour(i);
+                // dark edge for light windows, soft glow, then the circle itself
+                stroke(x, y, radius, width + 2.0 * m.ui, [0, 0, 0], alpha * 0.3);
+                stroke(x, y, radius, width * 2.6 + 3.0 * m.ui, rgb, alpha * 0.16);
+                stroke(x, y, radius, width, rgb, alpha);
+            }
+            for &age in &self.waves {
+                let t = ((age + ahead * STEP) / WAVE_LIFE).clamp(0.0, 1.0);
+                let reach = INNER_RADIUS + SPACING * BANDS as f64 + 26.0;
+                let radius = (INNER_RADIUS - 12.0 + (reach - INNER_RADIUS + 12.0) * t) * m.ui;
+                let fade = (1.0 - t) * (1.0 - t);
+                stroke(
+                    cursor.0,
+                    cursor.1,
+                    radius,
+                    (1.0 + 3.0 * (1.0 - t)) * m.ui,
+                    self.ring_colour(0),
+                    0.8 * fade,
+                );
+            }
+        }
+        self.circles = circles;
+    }
+
     fn colour(&self, column: usize, k: usize, rows: usize) -> [u8; 3] {
         let height = k as f64 / (rows.saturating_sub(1)).max(1) as f64;
         if self.state.color_mode == "custom" {
@@ -193,12 +347,16 @@ impl Viz {
     }
 
     /// Rebuilds the rectangles for this frame.
-    pub fn layout(&mut self, phase: f64, m: Metrics) {
+    /// `ahead` (0..1) is how far this frame is past the last physics step.
+    pub fn layout(&mut self, phase: f64, ahead: f64, cursor: (f64, f64), m: Metrics) {
+        self.ring_layout(phase, ahead, cursor, m);
         let mut cells = std::mem::take(&mut self.cells);
         cells.clear();
-        if self.visible && self.placed {
+        if self.visible && self.placed && self.state.style != "rings" {
             let rows = self.state.rows.clamp(1, 64) as usize;
-            let (left, base) = self.origin;
+            // speed is zero whenever the spectrum is not wobbling, so this is the origin itself then
+            let left = self.origin.0 + self.speed.0 * ahead;
+            let base = self.origin.1 + self.speed.1 * ahead;
             let amp = if self.state.wobble {
                 (m.cell * 0.2).min(1.4 * m.ui)
             } else {
@@ -300,7 +458,7 @@ mod tests {
         let mut beats = 0;
         for i in 0..frames {
             beats += usize::from(viz.physics((500.0, 500.0), M));
-            viz.layout(i as f64 * 0.075, M);
+            viz.layout(i as f64 * 0.075, 0.0, (500.0, 500.0), M);
         }
         beats
     }

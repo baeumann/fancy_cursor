@@ -74,14 +74,13 @@ pub fn run_overlay(
     let mut active = true;
     let mut meter = Meter::new(started);
     let mut next_frame = started;
+    let mut last_obs = started;
 
     loop {
         // Wait for the next frame.  While idle, a command ends the wait early.
         let mut woke_with = None;
         if active {
-            if let Some(wait) = next_frame.checked_duration_since(Instant::now()) {
-                std::thread::sleep(wait);
-            }
+            backend.wait_for_frame(next_frame);
         } else {
             match commands.recv_timeout(IDLE_FRAME) {
                 Ok(command) => woke_with = Some(command),
@@ -104,7 +103,8 @@ pub fn run_overlay(
         let dt = now.duration_since(last_step);
         last_step = now;
         // Deadlines accumulate, so a slightly late wake-up does not lower the frame rate.
-        next_frame = (next_frame + ACTIVE_FRAME).max(now);
+        // (Never further away than one frame: the screen may refresh faster than 60 Hz.)
+        next_frame = (next_frame + ACTIVE_FRAME).clamp(now, now + ACTIVE_FRAME);
 
         if now.duration_since(last_housekeeping) >= HOUSEKEEPING {
             last_housekeeping = now;
@@ -135,7 +135,9 @@ pub fn run_overlay(
                 meter.frame(engine.stats().render_ms);
             }
         }
-        if obs_active {
+        // The OBS page needs no more than 60 updates a second, however fast the screen is.
+        if obs_active && now.duration_since(last_obs) >= ACTIVE_FRAME - Duration::from_millis(2) {
+            last_obs = now;
             publish_to_obs(&shared, &engine, &backend, cursor, buttons);
         }
         active = visible || obs_active;

@@ -71,6 +71,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/pixel-map"),
     ("POST", "/visualizer/frame"),
     ("POST", "/visualizer/stop"),
+    ("POST", "/addon-icons"),
     ("POST", "/sound"),
     ("DELETE", "/v1/events?source_id=demo"),
 ];
@@ -293,6 +294,13 @@ pub(super) fn post(app: &AppState, request: &Request) -> Reply {
             202,
         ),
         "/visualizer/stop" => queued(shared.stop_visualizer(), 202),
+        "/addon-icons" => queued(
+            request
+                .json()
+                .map_err(rr_core::Error::new)
+                .and_then(|p| shared.set_addon_icons(&p)),
+            202,
+        ),
         "/sound" => {
             if !shared.sound_available() {
                 return Reply::Json(

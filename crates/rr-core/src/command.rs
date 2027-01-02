@@ -1,7 +1,7 @@
 //! The messages the HTTP side sends to the render thread (the Python `update_queue` items).
 
 use crate::toast::Toast;
-use crate::visual::{HorizontalState, PixelMapState, RingUpdate};
+use crate::visual::{HorizontalState, IconsState, PixelMapState, RingUpdate};
 
 /// One request for the renderer, in arrival order.  The renderer drains them once per frame.
 /// (Audio-visualizer frames and sounds do not travel here: see [`crate::Shared::take_visualizer_frame`]
@@ -46,4 +46,6 @@ pub enum Command {
     Horizontal(HorizontalState),
     /// Pixel-map layer changed (`POST /pixel-map`).
     PixelMap(PixelMapState),
+    /// The badges of the running add-ons (`POST /addon-icons`).
+    Icons(IconsState),
 }

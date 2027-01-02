@@ -14,6 +14,8 @@ Use one subfolder per add-on. The folder name becomes its ID. Put the executable
 ```text
 RubberRingFollower.exe
 addons/
+  addon-orbit/
+    RubberRingAddonOrbit.exe
   obs-companion/
     RubberRingOBSCompanion.exe
   scheduler/

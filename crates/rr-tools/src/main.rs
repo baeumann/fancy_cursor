@@ -16,7 +16,8 @@ use sha2::{Digest, Sha256};
 const NAME: &str = "RubberRingFollower";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Add-on folder (also its id) and program.
-const ADDONS: [(&str, &str); 5] = [
+const ADDONS: [(&str, &str); 6] = [
+    ("addon-orbit", "RubberRingAddonOrbit"),
     ("audio-visualizer", "RubberRingAudioVisualizer"),
     ("obs-companion", "RubberRingOBSCompanion"),
     ("scheduler", "RubberRingScheduler"),

@@ -19,11 +19,16 @@ is Windows only.
 
 | Add-on | What it needs | What it does |
 | --- | --- | --- |
-| Audio Visualizer | a playback device or microphone | rainbow spectrum beside the pointer |
+| Addon Orbit | nothing | small badges circling the pointer: which add-ons run, and how many |
+| Audio Visualizer | a playback device or microphone | rainbow spectrum beside the pointer, or circles around it |
 | Reminder Scheduler | nothing | timed reminders with snooze |
 | Twitch Alerts | Twitch application, channel | follows, subs, cheers, raids, redemptions |
 | Twitch Chat Overlay | Twitch application, channel | chat bubbles |
 | OBS Studio Companion | OBS WebSocket (OBS 28+) | stream, recording, scene, mic and replay notices |
+
+The visualizer's look is chosen in its settings under **Style**: spectrum bars beside the pointer, concentric circles
+around it, or both. The Addon Orbit badges move outward while the circles are showing. The badges and circles are part of
+the desktop overlay; the OBS Browser Source does not draw them.
 
 An add-on that is missing something stays open and says what in its log and status. Saving its settings restarts it.
 
@@ -70,7 +75,11 @@ The tag must match `version` under `[workspace.package]` in `Cargo.toml`. Two wa
 
 * **Button:** GitHub > Actions > *Build and release* > *Run workflow* > tick **release**. The tag
   `v<version>` is created for you.
-* **Tag:** `git tag v4.1.0 && git push origin v4.1.0` (`v.4.1.0` works too).
+* **Tag:** `git tag v4.2.0 && git push origin v4.2.0` (`v.4.2.0` works too).
 
 For the next release, raise the version, run `cargo update --workspace`, commit `Cargo.toml` and `Cargo.lock`, and
 update `CHANGELOG.md`.
+
+The release holds the Windows and Linux packages as soon as *Build and release* is green. It then starts the separate
+*macOS package* workflow, which attaches the (Intel) macOS package when a Mac runner is free. If that one fails or
+never starts, the release stays complete for Windows and Linux; run it again under Actions > *macOS package* with the tag.

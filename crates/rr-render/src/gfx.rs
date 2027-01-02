@@ -101,6 +101,60 @@ impl Canvas<'_> {
         }
     }
 
+    /// Anti-aliased filled circle.
+    pub fn disc(&mut self, cx: f32, cy: f32, r: f32, rgb: [u8; 3], opacity: f32) {
+        self.capsule(cx, cy, cx, cy, r * 2.0, rgb, opacity);
+    }
+
+    /// Anti-aliased line with round ends, `width` wide.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capsule(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        width: f32,
+        rgb: [u8; 3],
+        opacity: f32,
+    ) {
+        let half = width / 2.0;
+        if !(half > 0.0) || !(opacity > 0.0) || ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let m = half + 1.0;
+        let left = (x0.min(x1) - m).floor().max(0.0) as usize;
+        let right = ((x0.max(x1) + m).ceil().max(0.0) as usize).min(self.w);
+        let top = (y0.min(y1) - m).floor().max(0.0) as usize;
+        let bottom = ((y0.max(y1) + m).ceil().max(0.0) as usize).min(self.h);
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let length2 = dx * dx + dy * dy;
+        let full = premul(rgb, (opacity.min(1.0) * 255.0).round() as u32);
+        for y in top..bottom {
+            let py = y as f32 + 0.5;
+            for x in left..right {
+                let px = x as f32 + 0.5;
+                let t = if length2 > 0.0 {
+                    (((px - x0) * dx + (py - y0) * dy) / length2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (ex, ey) = (px - x0 - t * dx, py - y0 - t * dy);
+                let d2 = ex * ex + ey * ey;
+                let i = (y * self.w + x) * 4;
+                if half > 0.5 && d2 <= (half - 0.5) * (half - 0.5) {
+                    over(&mut self.buf[i..i + 4], full);
+                } else if d2 < (half + 0.5) * (half + 0.5) {
+                    let cov = (half + 0.5 - d2.sqrt()).clamp(0.0, 1.0) * opacity.min(1.0);
+                    let a = (cov * 255.0).round() as u32;
+                    if a > 0 {
+                        over(&mut self.buf[i..i + 4], premul(rgb, a));
+                    }
+                }
+            }
+        }
+    }
+
     /// Anti-aliased ring (circle outline) of radius `r` and line width `lw`.
     pub fn ring(&mut self, cx: f32, cy: f32, r: f32, lw: f32, rgb: [u8; 3], opacity: f32) {
         if !(r > 0.0) || !(lw > 0.0) || !cx.is_finite() || !cy.is_finite() {
@@ -125,9 +179,12 @@ impl Canvas<'_> {
             } else {
                 0.0
             };
+            // where the two halves of a row meet, no pixel may be blended twice
+            let mut done = 0usize;
             for (a, b) in [(cx - outer, cx - inner), (cx + inner, cx + outer)] {
-                let xa = (a - 0.5).floor().max(0.0) as usize;
+                let xa = ((a - 0.5).floor().max(0.0) as usize).max(done);
                 let xb = ((b + 0.5).ceil().min(self.w as f32)).max(0.0) as usize;
+                done = xb;
                 for x in xa..xb {
                     let dx = x as f32 + 0.5 - cx;
                     let dist = (dx * dx + dy * dy).sqrt();
@@ -136,6 +193,72 @@ impl Canvas<'_> {
                     if a > 0 {
                         let i = (y * self.w + x) * 4;
                         over(&mut self.buf[i..i + 4], premul(rgb, a));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Several circle strokes `(width, colour, opacity)` around one centre and radius, the first one undermost.
+    /// Gives the same picture as one [`Canvas::ring`] per stroke, but measures and blends every pixel only once:
+    /// the strokes are mixed beforehand into a table by distance from the circle.
+    pub fn halo(&mut self, cx: f32, cy: f32, r: f32, strokes: &[(f32, [u8; 3], f32)]) {
+        /// Table entries per pixel of distance.
+        const FINE: f32 = 8.0;
+        const SIZE: usize = 512;
+        let widest = strokes.iter().fold(0.0f32, |w, s| w.max(s.0));
+        if !(r > 0.0) || !(widest > 0.0) || !cx.is_finite() || !cy.is_finite() {
+            return;
+        }
+        // distance from the circle up to which anything is drawn
+        let reach = (widest / 2.0 + 0.5).min((SIZE - 2) as f32 / FINE);
+        let mut table = [0u32; SIZE];
+        for (i, entry) in table
+            .iter_mut()
+            .enumerate()
+            .take((reach * FINE) as usize + 1)
+        {
+            let off = i as f32 / FINE;
+            let mut mixed = [0u8; 4];
+            for &(lw, rgb, opacity) in strokes {
+                let a = ((lw / 2.0 + 0.5 - off).clamp(0.0, 1.0) * opacity * 255.0).round() as u32;
+                if a > 0 {
+                    over(&mut mixed, premul(rgb, a));
+                }
+            }
+            *entry = u32::from_le_bytes(mixed);
+        }
+        let (far, near) = (r + reach, r - reach);
+        let y0 = (cy - far - 1.0).floor().max(0.0) as usize;
+        let y1 = (cy + far + 1.0).ceil().min(self.h as f32).max(0.0) as usize;
+        for y in y0..y1 {
+            let dy = y as f32 + 0.5 - cy;
+            let outer2 = far * far - dy * dy;
+            if outer2 <= 0.0 {
+                continue;
+            }
+            let outer = outer2.sqrt();
+            let inner2 = near * near - dy * dy;
+            let inner = if near > 0.0 && inner2 > 0.0 {
+                inner2.sqrt()
+            } else {
+                0.0
+            };
+            let mut done = 0usize;
+            for (a, b) in [(cx - outer, cx - inner), (cx + inner, cx + outer)] {
+                let xa = ((a - 0.5).floor().max(0.0) as usize).max(done);
+                let xb = (((b + 0.5).ceil().max(0.0)) as usize).min(self.w);
+                if xa >= xb {
+                    continue;
+                }
+                done = xb;
+                let row = &mut self.buf[(y * self.w + xa) * 4..(y * self.w + xb) * 4];
+                for (x, pixel) in (xa..xb).zip(row.chunks_exact_mut(4)) {
+                    let dx = x as f32 + 0.5 - cx;
+                    let off = ((dx * dx + dy * dy).sqrt() - r).abs();
+                    let src = table[((off * FINE + 0.5) as usize).min(SIZE - 1)];
+                    if src != 0 {
+                        over(pixel, src);
                     }
                 }
             }

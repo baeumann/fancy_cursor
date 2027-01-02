@@ -21,17 +21,17 @@ impl Engine {
         let ring_nodes: Vec<Value> = self
             .nodes
             .iter()
-            .map(|n| json!({"x": r3(n.x - cx), "y": r3(n.y - cy)}))
+            .map(|n| json!({"x": r3(n.rx - cx), "y": r3(n.ry - cy)}))
             .collect();
         let h_nodes: Vec<Value> = self
             .hnodes
             .iter()
-            .map(|n| json!({"x": r3(n.x - cx), "y": r3(n.y - cy), "character": n.ch.to_string()}))
+            .map(|n| json!({"x": r3(n.rx - cx), "y": r3(n.ry - cy), "character": n.ch.to_string()}))
             .collect();
         let p_nodes: Vec<Value> = self
             .pnodes
             .iter()
-            .map(|n| json!({"x": r3(n.x - cx), "y": r3(n.y - cy), "color": n.color}))
+            .map(|n| json!({"x": r3(n.rx - cx), "y": r3(n.ry - cy), "color": n.color}))
             .collect();
 
         let mut horizontal = to_map(serde_json::to_value(&self.horizontal));
@@ -63,8 +63,8 @@ impl Engine {
             .iter()
             .map(|b| {
                 json!({
-                    "x": r3(b.x - cx),
-                    "y": r3(b.y - cy),
+                    "x": r3(b.rx - cx),
+                    "y": r3(b.ry - cy),
                     "width": b.w,
                     "height": b.h,
                     "username": b.username,

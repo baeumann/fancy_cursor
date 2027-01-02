@@ -9,6 +9,7 @@
 mod engine;
 mod gfx;
 mod obs;
+mod orbit;
 pub mod smoke;
 mod viz;
 

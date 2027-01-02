@@ -364,6 +364,14 @@ impl Shared {
         Ok(reply)
     }
 
+    /// `POST /addon-icons`: validate and hand over to the renderer.
+    pub fn set_addon_icons(&self, payload: &Value) -> Result<Value> {
+        let icons = crate::visual::normalize_icons_payload(payload)?;
+        let reply = json!({"queued": true, "icons": icons.items.len(), "visible": icons.visible});
+        self.send(Command::Icons(icons));
+        Ok(reply)
+    }
+
     /// `POST /visualizer/stop`.
     pub fn stop_visualizer(&self) -> Result<Value> {
         self.queue_visualizer_frame(&json!({"visible": false, "levels": []}))

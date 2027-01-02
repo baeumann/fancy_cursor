@@ -45,6 +45,13 @@ pub trait Backend {
     fn cursor(&mut self, shared: &Shared) -> (f32, f32);
     /// Mouse buttons currently held.
     fn buttons(&mut self) -> Buttons;
+    /// Waits until the next frame is due.  `deadline` is the fallback for a steady 60 Hz; a backend that can
+    /// follow the screen's refresh does that instead.
+    fn wait_for_frame(&mut self, deadline: std::time::Instant) {
+        if let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) {
+            std::thread::sleep(wait);
+        }
+    }
     /// Shows exactly these surfaces and hides every other one.
     fn present(&mut self, surfaces: &[Surface<'_>]);
     /// Re-asserts the always-on-top order.

@@ -30,6 +30,9 @@ fn manifest() -> Value {
             {"key": "device", "label": "Device name (optional)", "type": "text", "default": "", "max_length": 200},
             {"key": "color_mode", "label": "Colours", "type": "select", "default": "rainbow", "options": [
                 {"value": "rainbow", "label": "Moving rainbow"}, {"value": "custom", "label": "The three colours below"}]},
+            {"key": "style", "label": "Style", "type": "select", "default": "bars", "options": [
+                {"value": "bars", "label": "Spectrum bars beside the cursor"}, {"value": "rings", "label": "Concentric circles around the cursor"},
+                {"value": "both", "label": "Both"}]},
             number("columns", "Spectrum columns", 24.0, 12.0, 32.0, 1.0),
             number("rows", "Spectrum height", 12.0, 4.0, 16.0, 1.0),
             number("pixel_size", "Block size", 6.0, 2.0, 12.0, 1.0),
@@ -89,6 +92,10 @@ impl Settings {
                 "rows": whole("rows", 12.0, 4.0, 16.0),
                 "pixel_size": whole("pixel_size", 6.0, 2.0, 12.0),
                 "color_mode": color_mode,
+                "style": match setting_str(value, "style", "bars").as_str() {
+                    style @ ("rings" | "both") => style.to_string(),
+                    _ => "bars".to_string(),
+                },
                 "color": hex_color(value, "color", "#00FFAA"),
                 "accent_color": hex_color(value, "accent_color", "#37BFFF"),
                 "peak_color": hex_color(value, "peak_color", "#FF4BC8"),
@@ -284,6 +291,7 @@ fn with_overrides(mut settings: Value, args: &[String]) -> Value {
         "accent_color",
         "peak_color",
         "color_mode",
+        "style",
         "pixel_size",
         "offset_x",
         "offset_y",
