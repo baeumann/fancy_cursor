@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.2.2
+
+- A program started from `target/debug` or `target/release` lists the add-ons that `cargo build` put next to it.
+- Removed an unused dependency of the packaging tool.
+
 ## 4.2.1
 
 - Smoother motion: the ring, texts, pixels, chat bubbles and visualizer are drawn between two physics steps, so a

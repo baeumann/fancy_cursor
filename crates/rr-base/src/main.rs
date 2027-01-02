@@ -77,6 +77,8 @@ fn run(settings_dir: &std::path::Path) -> Result<ExitCode, String> {
         &api_url,
         HostOptions {
             adopt: platform::job::adopt_child,
+            // a folder chosen by hand is taken as it is
+            build_dir: config::built_programs_dir(),
             ..HostOptions::default()
         },
     ) {

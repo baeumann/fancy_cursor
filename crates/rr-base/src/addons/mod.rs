@@ -67,6 +67,17 @@ fn invalid<T>(message: impl Into<String>) -> HostResult<T> {
     Err(AddonError::Invalid(message.into()))
 }
 
+/// The add-ons of this repository (folder id, program name), as `cargo build` names them.  Only used to find them
+/// next to the main program; a release has them in `addons/<id>/`.
+const BUILT_HERE: [(&str, &str); 6] = [
+    ("addon-orbit", "RubberRingAddonOrbit"),
+    ("audio-visualizer", "RubberRingAudioVisualizer"),
+    ("obs-companion", "RubberRingOBSCompanion"),
+    ("scheduler", "RubberRingScheduler"),
+    ("twitch-alerts", "RubberRingTwitchAddon"),
+    ("twitch-chat", "RubberRingTwitchChat"),
+];
+
 /// Knobs of the host; the defaults are the production values.
 #[derive(Clone)]
 pub struct HostOptions {
@@ -82,6 +93,8 @@ pub struct HostOptions {
     pub connection_timeout: Duration,
     /// How long a panel button waits for the add-on's answer.
     pub action_timeout: Duration,
+    /// Where `cargo build` leaves the add-ons: side by side with the main program, not in `addons/`.
+    pub build_dir: Option<PathBuf>,
 }
 
 /// The production check for runnable files.
@@ -120,6 +133,7 @@ impl Default for HostOptions {
             heartbeat_timeout: Duration::from_secs_f64(manifest::HEARTBEAT_TIMEOUT_SECONDS),
             connection_timeout: Duration::from_secs_f64(manifest::CONNECTION_TIMEOUT_SECONDS),
             action_timeout: Duration::from_secs_f64(manifest::ACTION_TIMEOUT_SECONDS),
+            build_dir: None,
         }
     }
 }
@@ -474,6 +488,8 @@ impl AddonHost {
             }
         }
 
+        self.add_built(&mut discovered);
+
         let removed: Vec<String> = g
             .addons
             .iter()
@@ -504,6 +520,34 @@ impl AddonHost {
             }
         }
         self.expire_locked(g);
+    }
+
+    /// Add-ons lying next to the main program.  One in the add-ons folder with the same id wins.
+    fn add_built(&self, discovered: &mut Vec<Descriptor>) {
+        let Some(dir) = &self.options.build_dir else {
+            return;
+        };
+        for (id, program) in BUILT_HERE {
+            let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+            let path = dir.join(&name);
+            if discovered
+                .iter()
+                .any(|d| d.id == id && d.executable.is_some())
+                || !path.is_file()
+                || !(self.options.is_runnable)(&path)
+            {
+                continue;
+            }
+            let at = discovered
+                .iter()
+                .position(|d| d.id == id)
+                .unwrap_or_else(|| {
+                    discovered.push(Descriptor::bare(id));
+                    discovered.len() - 1
+                });
+            discovered[at].files.push(name);
+            discovered[at].executable = Some(absolute(&path));
+        }
     }
 
     fn expire_locked(&self, g: &mut Inner) {
@@ -1533,4 +1577,76 @@ fn write_private(path: &Path, text: &str) -> HostResult<()> {
 /// Lowercase text of a JSON value as Python `str()` would show it (ids in request bodies).
 pub(crate) fn text_of(value: Option<&Value>) -> String {
     value.map_or_else(String::new, pyval::to_str)
+}
+
+#[cfg(test)]
+mod build_dir_tests {
+    use super::*;
+
+    fn any_file(path: &Path) -> bool {
+        path.is_file()
+    }
+
+    #[test]
+    fn programs_from_cargo_build_are_found_and_the_addons_folder_wins() {
+        let root = std::env::temp_dir().join(format!("rr-built-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let packaged = root.join("addons").join("scheduler");
+        std::fs::create_dir_all(&packaged).unwrap();
+        let file = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        for name in ["RubberRingScheduler", "RubberRingAddonOrbit", "Unrelated"] {
+            std::fs::write(root.join(file(name)), "x").unwrap();
+        }
+        std::fs::write(packaged.join(file("RubberRingScheduler")), "x").unwrap();
+        #[cfg(unix)]
+        {
+            // only files marked as programs count here
+            use std::os::unix::fs::PermissionsExt;
+            let program = packaged.join("RubberRingScheduler");
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let host = AddonHost::new(
+            root.join("addons"),
+            root.join("user"),
+            "http://127.0.0.1:1",
+            HostOptions {
+                is_runnable: any_file,
+                build_dir: Some(root.clone()),
+                ..HostOptions::default()
+            },
+        )
+        .unwrap();
+        let g = host.lock();
+        let mut ids: Vec<&str> = g.addons.iter().map(|a| a.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["addon-orbit", "scheduler"]);
+        let scheduler = g
+            .descriptor("scheduler")
+            .ok()
+            .and_then(|d| d.executable.clone());
+        assert!(scheduler.unwrap().starts_with(absolute(&packaged)));
+        drop(g);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A new add-on crate must be added to `BUILT_HERE`.
+    #[test]
+    fn every_addon_crate_is_listed() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = 0;
+        for entry in std::fs::read_dir(crates).unwrap().flatten() {
+            if !entry.file_name().to_string_lossy().starts_with("addon-") {
+                continue;
+            }
+            let manifest = std::fs::read_to_string(entry.path().join("Cargo.toml")).unwrap();
+            assert!(
+                BUILT_HERE
+                    .iter()
+                    .any(|(_, program)| manifest.contains(&format!("\"{program}\""))),
+                "{manifest}"
+            );
+            found += 1;
+        }
+        assert_eq!(found, BUILT_HERE.len());
+    }
 }

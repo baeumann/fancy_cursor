@@ -13,5 +13,4 @@ name = "rr-tools"
 path = "src/main.rs"
 
 [dependencies]
-serde_json = { workspace = true }
 sha2 = { workspace = true }

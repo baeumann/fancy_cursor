@@ -1,6 +1,6 @@
 name: Build and release
 
-# Release: push a tag that matches the version in Cargo.toml (v4.2.1 or v.4.2.1), or open
+# Release: push a tag that matches the version in Cargo.toml (v4.2.2 or v.4.2.2), or open
 # Actions > "Build and release" > "Run workflow", tick "release", and the tag is created for you.
 on:
   push:

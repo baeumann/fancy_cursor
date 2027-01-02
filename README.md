@@ -69,13 +69,16 @@ cargo build --release --workspace        # Linux also needs: pkg-config libasoun
 cargo run --release -p rr-tools -- package
 ```
 
+After `cargo build`, start `RubberRingFollower` from `target/debug` or `target/release`: the add-ons built next to it
+are listed without being copied anywhere. A copy in an `addons/<id>/` folder there takes precedence.
+
 ## Release
 
 The tag must match `version` under `[workspace.package]` in `Cargo.toml`. Two ways:
 
 * **Button:** GitHub > Actions > *Build and release* > *Run workflow* > tick **release**. The tag
   `v<version>` is created for you.
-* **Tag:** `git tag v4.2.1 && git push origin v4.2.1` (`v.4.2.1` works too).
+* **Tag:** `git tag v4.2.2 && git push origin v4.2.2` (`v.4.2.2` works too).
 
 For the next release, raise the version, run `cargo update --workspace`, commit `Cargo.toml` and `Cargo.lock`, and
 update `CHANGELOG.md`.

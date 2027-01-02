@@ -50,6 +50,17 @@ pub fn addons_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("addons"))
 }
 
+/// The folder of the main program, where `cargo build` also puts the add-ons.  `None` when
+/// `RUBBER_RING_ADDONS_DIR` chooses where add-ons come from.
+pub fn built_programs_dir() -> Option<PathBuf> {
+    if env_path(ENV_ADDONS_DIR).is_some() {
+        return None;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
+}
+
 /// The API port: `RUBBER_RING_PORT` or 8765.
 pub fn api_port() -> Result<u16, String> {
     match std::env::var(ENV_PORT) {
