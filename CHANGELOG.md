@@ -1,6 +1,6 @@
 # Changelog
 
-## 4.2.0
+## 4.2.1
 
 - Smoother motion: the ring, texts, pixels, chat bubbles and visualizer are drawn between two physics steps, so a
   frame that comes a little early or late no longer stands still or jumps. On Windows, frames now follow the screen's

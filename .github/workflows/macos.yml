@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release to add the macOS package to, for example v4.2.0
+        description: Release to add the macOS package to, for example v4.2.1
         required: true
         type: string
 

@@ -1,0 +1,4 @@
+# Unix line endings everywhere, also on Windows checkouts.
+* text=auto eol=lf
+*.png binary
+*.ttf binary

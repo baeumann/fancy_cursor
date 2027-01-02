@@ -75,7 +75,7 @@ The tag must match `version` under `[workspace.package]` in `Cargo.toml`. Two wa
 
 * **Button:** GitHub > Actions > *Build and release* > *Run workflow* > tick **release**. The tag
   `v<version>` is created for you.
-* **Tag:** `git tag v4.2.0 && git push origin v4.2.0` (`v.4.2.0` works too).
+* **Tag:** `git tag v4.2.1 && git push origin v4.2.1` (`v.4.2.1` works too).
 
 For the next release, raise the version, run `cargo update --workspace`, commit `Cargo.toml` and `Cargo.lock`, and
 update `CHANGELOG.md`.
